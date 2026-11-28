@@ -232,7 +232,7 @@ $script:compInfo = New-Object Microsoft.VisualBasic.Devices.ComputerInfo
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Security Sentinel Ultra v7.0 - Cyber-EDR Command Center" Height="830" Width="1080"
+        Title="Security Sentinel Ultra v8.0 - Cyber-EDR Command Center" Height="830" Width="1140"
         WindowStartupLocation="CenterScreen" Background="#060911" FontFamily="Segoe UI"
         Foreground="#E2E8F0">
     <Window.Resources>
@@ -318,7 +318,7 @@ $script:compInfo = New-Object Microsoft.VisualBasic.Devices.ComputerInfo
                         </Border>
                         <TextBlock Text="SECURITY SENTINEL ULTRA" FontSize="22" FontWeight="Bold" Foreground="#38BDF8" VerticalAlignment="Center"/>
                         <Border Background="#1E1B4B" BorderBrush="#4338CA" BorderThickness="1" CornerRadius="4" Padding="8,2" Margin="10,0,0,0" VerticalAlignment="Center">
-                            <TextBlock Text="v7.0 WORK & GAMING SAFE-MODE" FontSize="11" FontWeight="Bold" Foreground="#818CF8"/>
+                            <TextBlock Text="v8.0 WORK &amp; GAMING SAFE-MODE" FontSize="11" FontWeight="Bold" Foreground="#818CF8"/>
                         </Border>
                     </StackPanel>
                     <TextBlock Text="Autonomous Endpoint Defense | Real-Time Hardware &amp; Process Telemetry | Response Engine | SHA-256 VT &amp; Discord Integration" FontSize="12" Foreground="#94A3B8" Margin="0,5,0,0"/>

@@ -387,6 +387,15 @@ try {
         ($trayText -match "SecuritySentinelTraySingleton")
     )
 
+    $xamlValid = $false
+    if ($dashText -match '(?s)\[xml\]\$xaml\s*=\s*@"\r?\n(.*?)\r?\n"@') {
+        try {
+            $parsedXaml = [xml]$Matches[1]
+            if ($parsedXaml.Window) { $xamlValid = $true }
+        } catch {}
+    }
+    Assert-Test -Name "Dashboard XAML parses cleanly as valid XML Document without unescaped entities" -Condition $xamlValid
+
     Write-Host "`n======================================================================" -ForegroundColor Cyan
     Write-Host "   SUMMARY: $passedTests / $totalTests TESTS PASSED ($failedTests FAILED)" -ForegroundColor $(if ($failedTests -eq 0) { "Green" } else { "Red" })
     Write-Host "======================================================================" -ForegroundColor Cyan
