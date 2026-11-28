@@ -277,7 +277,7 @@ foreach ($s in $coreScripts) {
         Copy-Item $srcFile $dstFile -Force
     }
 }
-foreach ($asset in @("sentinel.ico", "sentinel.png", "sentinel.jpg")) {
+foreach ($asset in @("sentinel.ico", "sentinel.png", "sentinel.jpg", "ioc_hashes.txt")) {
     $srcAsset = Join-Path $SourceDir $asset
     $dstAsset = Join-Path $TargetDir $asset
     if ((Test-Path $srcAsset) -and ($srcAsset -ne $dstAsset)) {
@@ -344,6 +344,13 @@ if ($isAdmin) {
             if ($LASTEXITCODE -ne 0) {
                 throw "Failed to apply NTFS ACL to $sf"
             }
+        }
+    }
+    $quarFolder = Join-Path $StateDir "quarantine"
+    if (Test-Path $quarFolder) {
+        icacls $quarFolder /inheritance:r /grant:r "SYSTEM:(OI)(CI)(F)" /grant:r "Administrators:(OI)(CI)(F)" /C /Q 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to apply NTFS ACL to quarantine folder $quarFolder"
         }
     }
     Write-Host "  -> Target Isolation ($TargetDir), HKLM IntegrityAnchor + PublicHashes & NTFS ACL Hardening verified." -ForegroundColor Green

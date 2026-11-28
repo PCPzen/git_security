@@ -184,4 +184,46 @@ Describe "Security Sentinel Ultra v8.0 Enterprise Security Controls" {
             $parsed.Name | Should -Be "powershell.exe"
         }
     }
+
+    Context "6. Next-Gen EDR Upgrades (Ransomware T1490, LSASS Event 10, Local IOC, Downloads Rule 3)" {
+        It "Should block vssadmin shadow-copy deletion with Score >= 85 (T1490)" {
+            $rp = [PSCustomObject]@{
+                ProcessId       = 92001
+                ParentProcessId = 1000
+                CreationDate    = "2026112903"
+                Name            = "vssadmin.exe"
+                ExecutablePath  = "$env:SystemRoot\System32\vssadmin.exe"
+                CommandLine     = "vssadmin.exe delete shadows /all /quiet"
+            }
+            $res = Inspect-SingleProcess -p $rp -procMap @{}
+            $res.Action | Should -Be "RansomwareRecoveryBlocked"
+            $res.RiskScore | Should -BeGreaterOrEqual 85
+            $res.Forensics.MitreTechniques | Should -Contain "T1490 Inhibit System Recovery"
+        }
+
+        It "Should detect unauthorized Sysmon Event 10 LSASS ProcessAccess (T1003.001)" {
+            $xml10 = @"
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System><EventID>10</EventID></System>
+  <EventData>
+    <Data Name="SourceProcessId">5150</Data>
+    <Data Name="SourceImage">C:\Temp\dumper.exe</Data>
+    <Data Name="TargetImage">C:\Windows\System32\lsass.exe</Data>
+    <Data Name="GrantedAccess">0x1FFFFF</Data>
+  </EventData>
+</Event>
+"@
+            $p10 = Parse-Event10LsassXml -EventXmlString $xml10
+            $p10.IsSuspicious | Should -Be $true
+            $p10.SourceProcessId | Should -Be 5150
+        }
+
+        It "Should detect local threat-intel IOC hash match with +55 score" {
+            $sha = "b" * 64
+            Add-LocalIocHash -Sha256 $sha
+            Get-LocalIocMatch -Sha256 $sha | Should -Be $true
+            $tr = Get-ForensicTriage -ProcessId 0 -FilePath "C:\Users\Public\bad.exe" -CommandLine "bad.exe" -IsUnsigned $true -IsLocalIocMatch $true
+            $tr.RiskScore | Should -BeGreaterOrEqual 85
+        }
+    }
 }

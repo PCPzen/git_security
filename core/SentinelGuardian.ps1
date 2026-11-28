@@ -12,13 +12,23 @@ param(
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'SilentlyContinue'
 
+$RegInstallDir = $null
+foreach ($rp in @("HKLM:\SOFTWARE\SecuritySentinel\PublicHashes", "HKLM:\SOFTWARE\SecuritySentinel\IntegrityAnchor")) {
+    if (Test-Path $rp) {
+        $d = (Get-ItemProperty -Path $rp -Name "InstallDir" -ErrorAction SilentlyContinue).InstallDir
+        if ($d -and (Test-Path (Join-Path $d "SentinelWatchdog.ps1"))) { $RegInstallDir = $d; break }
+    }
+}
+
 $ProgDir      = "$env:ProgramFiles\SecuritySentinel"
 $StateDir     = if ($LibraryOnly -and -not [string]::IsNullOrWhiteSpace($TestStateDir)) {
     $TestStateDir
 } else {
     Join-Path $env:LOCALAPPDATA "SecuritySentinel"
 }
-$SentinelDir  = if (Test-Path (Join-Path $ProgDir "SentinelWatchdog.ps1")) {
+$SentinelDir  = if ($RegInstallDir) {
+    $RegInstallDir
+} elseif (Test-Path (Join-Path $ProgDir "SentinelWatchdog.ps1")) {
     $ProgDir
 } elseif ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot "SentinelWatchdog.ps1"))) {
     $PSScriptRoot

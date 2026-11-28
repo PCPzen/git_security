@@ -10,9 +10,19 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security
 
+$RegInstallDir = $null
+foreach ($rp in @("HKLM:\SOFTWARE\SecuritySentinel\PublicHashes", "HKLM:\SOFTWARE\SecuritySentinel\IntegrityAnchor")) {
+    if (Test-Path $rp) {
+        $d = (Get-ItemProperty -Path $rp -Name "InstallDir" -ErrorAction SilentlyContinue).InstallDir
+        if ($d -and (Test-Path (Join-Path $d "SentinelWatchdog.ps1"))) { $RegInstallDir = $d; break }
+    }
+}
+
 $ProgDir      = "$env:ProgramFiles\SecuritySentinel"
 $StateDir     = Join-Path $env:LOCALAPPDATA "SecuritySentinel"
-$SentinelDir  = if (Test-Path (Join-Path $ProgDir "SentinelWatchdog.ps1")) {
+$SentinelDir  = if ($RegInstallDir) {
+    $RegInstallDir
+} elseif (Test-Path (Join-Path $ProgDir "SentinelWatchdog.ps1")) {
     $ProgDir
 } elseif ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot "SentinelWatchdog.ps1"))) {
     $PSScriptRoot
@@ -124,7 +134,11 @@ if (-not $actualWdHash -or ($actualWdHash.ToUpper() -ne $expectedWdHash)) {
 if (Test-Path $GuardianPath -PathType Leaf) {
     $expectedGdHash = Get-TrustedScriptHash -ScriptName "SentinelGuardian.ps1"
     $actualGdHash   = (Get-FileHash -Path $GuardianPath -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
-    if ($expectedGdHash -and ($actualGdHash.ToUpper() -ne $expectedGdHash)) {
+    if ([string]::IsNullOrWhiteSpace($expectedGdHash)) {
+        Write-Host "[TAMPER-BLOCKED] External Trust Anchor missing or unreadable for SentinelGuardian.ps1! Refusing to start." -ForegroundColor Red
+        exit 1
+    }
+    if (-not $actualGdHash -or ($actualGdHash.ToUpper() -ne $expectedGdHash)) {
         Write-Host "[TAMPER-BLOCKED] SentinelGuardian.ps1 SHA-256 mismatch against Trust Anchor!" -ForegroundColor Red
         exit 1
     }

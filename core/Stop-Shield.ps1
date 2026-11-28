@@ -13,9 +13,19 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security
 
+$RegInstallDir = $null
+foreach ($rp in @("HKLM:\SOFTWARE\SecuritySentinel\PublicHashes", "HKLM:\SOFTWARE\SecuritySentinel\IntegrityAnchor")) {
+    if (Test-Path $rp) {
+        $d = (Get-ItemProperty -Path $rp -Name "InstallDir" -ErrorAction SilentlyContinue).InstallDir
+        if ($d -and (Test-Path (Join-Path $d "SentinelWatchdog.ps1"))) { $RegInstallDir = $d; break }
+    }
+}
+
 $ProgDir       = "$env:ProgramFiles\SecuritySentinel"
 $StateDir      = Join-Path $env:LOCALAPPDATA "SecuritySentinel"
-$SentinelDir   = if (Test-Path (Join-Path $ProgDir "SentinelWatchdog.ps1")) {
+$SentinelDir   = if ($RegInstallDir) {
+    $RegInstallDir
+} elseif (Test-Path (Join-Path $ProgDir "SentinelWatchdog.ps1")) {
     $ProgDir
 } elseif ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot "SentinelWatchdog.ps1"))) {
     $PSScriptRoot
@@ -122,11 +132,17 @@ try {
 
 if (Test-Path $StartScript -PathType Leaf) {
     try {
-        $resumeAction  = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -File `"$StartScript`" -Quiet"
-        $resumeTrigger = New-ScheduledTaskTrigger -Once -At $resumeAt
+        $resumeAction   = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -File `"$StartScript`" -Quiet"
+        $resumeTrigger  = New-ScheduledTaskTrigger -Once -At $resumeAt
         $resumeSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
         Unregister-ScheduledTask -TaskName "SecuritySentinelAutoResume" -Confirm:$false -ErrorAction SilentlyContinue
-        Register-ScheduledTask -TaskName "SecuritySentinelAutoResume" -Action $resumeAction -Trigger $resumeTrigger -Settings $resumeSettings -Description "Auto-resume Security Sentinel Ultra Shield after pause" -ErrorAction SilentlyContinue | Out-Null
+        $curPrincipal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+        if ($curPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $resumePrincipal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
+            Register-ScheduledTask -TaskName "SecuritySentinelAutoResume" -Action $resumeAction -Trigger $resumeTrigger -Settings $resumeSettings -Principal $resumePrincipal -Description "Auto-resume Security Sentinel Ultra Shield after pause" -ErrorAction SilentlyContinue | Out-Null
+        } else {
+            Register-ScheduledTask -TaskName "SecuritySentinelAutoResume" -Action $resumeAction -Trigger $resumeTrigger -Settings $resumeSettings -Description "Auto-resume Security Sentinel Ultra Shield after pause" -ErrorAction SilentlyContinue | Out-Null
+        }
     } catch {}
 }
 

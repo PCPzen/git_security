@@ -289,6 +289,69 @@ try {
         $script:LogTipFile = $savedTipFile
     }
 
+    Write-Host "`n[SUITE 12] Next-Gen EDR Upgrades (Anti-Ransomware T1490, LSASS Event 10, Local IOC, Downloads/Public Rule 3, Guardian Fail-Closed)" -ForegroundColor Yellow
+    $ransomProc = [PSCustomObject]@{
+        ProcessId       = 91001
+        ParentProcessId = 1000
+        CreationDate    = "2026112901"
+        Name            = "vssadmin.exe"
+        ExecutablePath  = "$env:SystemRoot\System32\vssadmin.exe"
+        CommandLine     = "vssadmin.exe delete shadows /all /quiet"
+    }
+    $ransomRes = Inspect-SingleProcess -p $ransomProc -procMap @{}
+    Assert-Test -Name "Anti-Ransomware T1490 blocks vssadmin delete shadows (Score >= 85)" -Condition (
+        ($ransomRes.Action -eq "RansomwareRecoveryBlocked") -and
+        ($ransomRes.RiskScore -ge 85) -and
+        ($ransomRes.Forensics.MitreTechniques -contains "T1490 Inhibit System Recovery")
+    )
+
+    $xml10Mal = @"
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System><EventID>10</EventID></System>
+  <EventData>
+    <Data Name="SourceProcessId">4242</Data>
+    <Data Name="SourceImage">C:\Users\Public\mimikatz.exe</Data>
+    <Data Name="TargetImage">C:\Windows\System32\lsass.exe</Data>
+    <Data Name="GrantedAccess">0x1410</Data>
+  </EventData>
+</Event>
+"@
+    $p10Mal = Parse-Event10LsassXml -EventXmlString $xml10Mal
+    $xml10Benign = $xml10Mal -replace 'C:\\Users\\Public\\mimikatz\.exe', 'C:\Windows\System32\svchost.exe'
+    $p10Benign = Parse-Event10LsassXml -EventXmlString $xml10Benign
+    Assert-Test -Name "Sysmon Event 10 LSASS parser flags untrusted dumper and allows svchost.exe" -Condition (
+        $p10Mal.IsSuspicious -and ($p10Mal.SourceProcessId -eq 4242) -and (-not $p10Benign.IsSuspicious)
+    )
+
+    $dlBenign = [PSCustomObject]@{
+        ProcessId       = 91002
+        ParentProcessId = 1000
+        CreationDate    = "2026112902"
+        Name            = "portable_tool.exe"
+        ExecutablePath  = "C:\Users\tester\Downloads\portable_tool.exe"
+        CommandLine     = "`"C:\Users\tester\Downloads\portable_tool.exe`""
+    }
+    $dlBenignRes = Inspect-SingleProcess -p $dlBenign -procMap @{}
+    Assert-Test -Name "Expanded Rule 3 inspects Downloads/Public while Safe-Mode avoids freezing benign unsigned app (Score 60)" -Condition (
+        ($dlBenignRes.Action -eq "UnsignedTempHandled") -and (-not $dlBenignRes.Frozen) -and ($dlBenignRes.RiskScore -eq 60)
+    )
+
+    $sampleSha = "a" * 64
+    Add-LocalIocHash -Sha256 $sampleSha
+    $iocTriage = Get-ForensicTriage -ProcessId 0 -FilePath "C:\Users\Public\dropper.exe" -CommandLine "dropper.exe" -IsUnsigned $true -IsLocalIocMatch (Get-LocalIocMatch -Sha256 $sampleSha)
+    Assert-Test -Name "Local IOC Threat-Intel blocklist match boosts score >= 85 with T1204.002" -Condition (
+        (Get-LocalIocMatch -Sha256 $sampleSha) -and
+        ($iocTriage.RiskScore -ge 85) -and
+        ($iocTriage.Reasons -contains "LocalThreatIntelIocMatch(+55)")
+    )
+
+    $startScriptText = Get-Content (Join-Path $CoreDir "Start-Shield.ps1") -Raw -Encoding UTF8
+    Assert-Test -Name "Start-Shield.ps1 fails closed when SentinelGuardian.ps1 hash is missing and checks PublicHashes\InstallDir" -Condition (
+        ($startScriptText -match "External Trust Anchor missing or unreadable for SentinelGuardian\.ps1") -and
+        ($startScriptText -match "PublicHashes") -and
+        ($stopScriptText -match "RunLevel Highest")
+    )
+
     Write-Host "`n======================================================================" -ForegroundColor Cyan
     Write-Host "   SUMMARY: $passedTests / $totalTests TESTS PASSED ($failedTests FAILED)" -ForegroundColor $(if ($failedTests -eq 0) { "Green" } else { "Red" })
     Write-Host "======================================================================" -ForegroundColor Cyan

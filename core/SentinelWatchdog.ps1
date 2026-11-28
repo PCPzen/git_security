@@ -26,13 +26,23 @@ param(
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'SilentlyContinue'
 
+$RegInstallDir = $null
+foreach ($rp in @("HKLM:\SOFTWARE\SecuritySentinel\PublicHashes", "HKLM:\SOFTWARE\SecuritySentinel\IntegrityAnchor")) {
+    if (Test-Path $rp) {
+        $d = (Get-ItemProperty -Path $rp -Name "InstallDir" -ErrorAction SilentlyContinue).InstallDir
+        if ($d -and (Test-Path (Join-Path $d "SentinelWatchdog.ps1"))) { $RegInstallDir = $d; break }
+    }
+}
+
 $ProgDir      = "$env:ProgramFiles\SecuritySentinel"
 $StateDir     = if ($LibraryOnly -and -not [string]::IsNullOrWhiteSpace($TestStateDir)) {
     $TestStateDir
 } else {
     "$env:LOCALAPPDATA\SecuritySentinel"
 }
-$SentinelDir  = if (Test-Path (Join-Path $ProgDir "SentinelWatchdog.ps1")) {
+$SentinelDir  = if ($RegInstallDir) {
+    $RegInstallDir
+} elseif (Test-Path (Join-Path $ProgDir "SentinelWatchdog.ps1")) {
     $ProgDir
 } elseif ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot "SentinelWatchdog.ps1"))) {
     $PSScriptRoot
@@ -77,6 +87,7 @@ namespace SentinelNative {
         public string[] C2Indicators = new string[0];
         public int RwxPrivateRegions = 0;
         public int UnbackedPeHeaders = 0;
+        public int UnbackedExecThreads = 0;
         public int TotalBytesScanned = 0;
     }
 
@@ -114,6 +125,32 @@ namespace SentinelNative {
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr VirtualQueryEx(IntPtr hProcess, IntPtr lpAddress, out MEMORY_BASIC_INFORMATION lpBuffer, uint dwLength);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool Thread32First(IntPtr hSnapshot, ref THREADENTRY32 lpte);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool Thread32Next(IntPtr hSnapshot, ref THREADENTRY32 lpte);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenThread(uint dwDesiredAccess, bool bInheritHandle, uint dwThreadId);
+
+        [DllImport("ntdll.dll", SetLastError = true)]
+        private static extern int NtQueryInformationThread(IntPtr ThreadHandle, int ThreadInformationClass, out IntPtr ThreadInformation, int ThreadInformationLength, out int ReturnLength);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct THREADENTRY32 {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ThreadID;
+            public uint th32OwnerProcessID;
+            public int tpBasePri;
+            public int tpDeltaPri;
+            public uint dwFlags;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         public struct MEMORY_BASIC_INFORMATION {
             public IntPtr BaseAddress;
@@ -128,6 +165,8 @@ namespace SentinelNative {
         private const uint PROCESS_SUSPEND_RESUME = 0x0800;
         private const uint PROCESS_QUERY_INFORMATION = 0x0400;
         private const uint PROCESS_VM_READ = 0x0010;
+        private const uint TH32CS_SNAPTHREAD = 0x00000004;
+        private const uint THREAD_QUERY_INFORMATION = 0x0040;
         private const int DACL_SECURITY_INFORMATION = 0x00000004;
 
         private const uint MEM_COMMIT = 0x1000;
@@ -232,7 +271,8 @@ namespace SentinelNative {
             string[] patterns = new string[] {
                 @"https?://(ptb\.|canary\.)?discord(app)?\.com/api/webhooks/[0-9]{15,22}/[A-Za-z0-9_-]{30,80}",
                 @"https?://api\.telegram\.org/bot[0-9]{8,12}:[A-Za-z0-9_-]{30,50}",
-                @"https?://[a-zA-Z0-9-]+\.(ngrok-free\.app|ngrok\.io|trycloudflare\.com|loca\.lt|pastebin\.com/raw)/[^\s""'<>\\x00]{1,80}",
+                @"https?://[a-zA-Z0-9-]+\.(ngrok-free\.app|ngrok\.io|trycloudflare\.com|loca\.lt|workers\.dev|pastebin\.com/raw)/[^\s""'<>\\x00]{1,80}",
+                @"https?://hooks\.slack\.com/services/[A-Za-z0-9/_-]{20,80}",
                 @"https?://(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::[0-9]{2,5})?(?:/[^\s""'<>\\x00]{1,60})?"
             };
             foreach (string pat in patterns) {
@@ -268,16 +308,66 @@ namespace SentinelNative {
         }
 
         private static bool HasEmbeddedPeHeader(byte[] buf, int bytesRead) {
-            if (bytesRead < 256) return false;
-            if (buf[0] == 0x4D && buf[1] == 0x5A) {
-                int lfanew = BitConverter.ToInt32(buf, 0x3C);
-                if (lfanew > 0 && lfanew + 4 < bytesRead) {
-                    if (buf[lfanew] == 0x50 && buf[lfanew + 1] == 0x45 && buf[lfanew + 2] == 0x00 && buf[lfanew + 3] == 0x00) {
-                        return true;
+            if (bytesRead < 128) return false;
+            int maxOffset = Math.Min(bytesRead - 64, 1024);
+            for (int off = 0; off <= maxOffset; off += 4) {
+                if (buf[off] == 0x4D && buf[off + 1] == 0x5A) {
+                    int lfanew = BitConverter.ToInt32(buf, off + 0x3C);
+                    if (lfanew >= 0x20 && lfanew <= 0x1000 && (off + lfanew + 4) <= bytesRead) {
+                        int peOff = off + lfanew;
+                        if (buf[peOff] == 0x50 && buf[peOff + 1] == 0x45 && buf[peOff + 2] == 0x00 && buf[peOff + 3] == 0x00) {
+                            return true;
+                        }
                     }
                 }
             }
             return false;
+        }
+
+        private static int CountUnbackedExecutableThreads(IntPtr hProc, int pid, uint mbiSize) {
+            int unbacked = 0;
+            IntPtr hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if (hSnap == IntPtr.Zero || hSnap == new IntPtr(-1)) return 0;
+            try {
+                THREADENTRY32 te = new THREADENTRY32();
+                te.dwSize = (uint)Marshal.SizeOf(typeof(THREADENTRY32));
+                if (Thread32First(hSnap, ref te)) {
+                    int checkedCount = 0;
+                    do {
+                        if ((int)te.th32OwnerProcessID == pid) {
+                            checkedCount++;
+                            if (checkedCount > 128) break;
+                            IntPtr hTh = OpenThread(THREAD_QUERY_INFORMATION, false, te.th32ThreadID);
+                            if (hTh != IntPtr.Zero) {
+                                try {
+                                    IntPtr startAddr = IntPtr.Zero;
+                                    int retLen = 0;
+                                    if (NtQueryInformationThread(hTh, 9, out startAddr, IntPtr.Size, out retLen) == 0 && startAddr != IntPtr.Zero) {
+                                        MEMORY_BASIC_INFORMATION tMbi;
+                                        if (VirtualQueryEx(hProc, startAddr, out tMbi, mbiSize) != IntPtr.Zero) {
+                                            if (tMbi.State == MEM_COMMIT && tMbi.Type == MEM_PRIVATE) {
+                                                unbacked++;
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    CloseHandle(hTh);
+                                }
+                            }
+                        }
+                        te.dwSize = (uint)Marshal.SizeOf(typeof(THREADENTRY32));
+                    } while (Thread32Next(hSnap, ref te));
+                }
+            } catch {} finally {
+                CloseHandle(hSnap);
+            }
+            return unbacked;
+        }
+
+        private class MemRegionTarget {
+            public IntPtr BaseAddr;
+            public int SizeToRead;
+            public bool IsPrivateExec;
         }
 
         public static MemoryScanReport AnalyzeProcessMemory(int pid) {
@@ -293,11 +383,18 @@ namespace SentinelNative {
                 int totalBytesScanned = 0;
                 int maxTotalScan = 64 * 1024 * 1024;
                 uint mbiSize = (uint)Marshal.SizeOf(typeof(MEMORY_BASIC_INFORMATION));
+                List<MemRegionTarget> priorityRegions = new List<MemRegionTarget>();
+                List<MemRegionTarget> secondaryRegions = new List<MemRegionTarget>();
+                int regionCap = 0;
 
-                while (address < maxAddress && totalBytesScanned < maxTotalScan) {
+                report.UnbackedExecThreads = CountUnbackedExecutableThreads(hProc, pid, mbiSize);
+
+                // Pass 1: Classify committed regions so MEM_PRIVATE + Executable (RWX/RX) regions are ALWAYS scanned BEFORE data padding!
+                while (address < maxAddress && regionCap < 16384) {
                     MEMORY_BASIC_INFORMATION mbi;
                     IntPtr ret = VirtualQueryEx(hProc, (IntPtr)address, out mbi, mbiSize);
                     if (ret == IntPtr.Zero) break;
+                    regionCap++;
 
                     long regionSize = mbi.RegionSize.ToInt64();
                     if (regionSize <= 0) break;
@@ -314,13 +411,30 @@ namespace SentinelNative {
                     }
 
                     if (isCommitted && isAccessible && regionSize <= (2 * 1024 * 1024)) {
-                        int toRead = (int)Math.Min(regionSize, 262144);
-                        byte[] buf = new byte[toRead];
+                        MemRegionTarget target = new MemRegionTarget();
+                        target.BaseAddr = mbi.BaseAddress;
+                        target.SizeToRead = (int)Math.Min(regionSize, 262144);
+                        target.IsPrivateExec = (isPrivate && isExec);
+                        if (target.IsPrivateExec) {
+                            priorityRegions.Add(target);
+                        } else {
+                            secondaryRegions.Add(target);
+                        }
+                    }
+                    address = mbi.BaseAddress.ToInt64() + regionSize;
+                }
+
+                // Pass 2: Read priority private-executable regions first, then general heap/data within 64MB cap
+                List<MemRegionTarget>[] passes = new List<MemRegionTarget>[] { priorityRegions, secondaryRegions };
+                foreach (List<MemRegionTarget> passList in passes) {
+                    foreach (MemRegionTarget reg in passList) {
+                        if (totalBytesScanned >= maxTotalScan) break;
+                        byte[] buf = new byte[reg.SizeToRead];
                         int bytesRead = 0;
-                        if (ReadProcessMemory(hProc, mbi.BaseAddress, buf, toRead, out bytesRead) && bytesRead > 0) {
+                        if (ReadProcessMemory(hProc, reg.BaseAddr, buf, reg.SizeToRead, out bytesRead) && bytesRead > 0) {
                             totalBytesScanned += bytesRead;
 
-                            if (isPrivate && isExec && HasEmbeddedPeHeader(buf, bytesRead)) {
+                            if (reg.IsPrivateExec && HasEmbeddedPeHeader(buf, bytesRead)) {
                                 report.UnbackedPeHeaders++;
                             }
 
@@ -330,7 +444,6 @@ namespace SentinelNative {
                             }
                         }
                     }
-                    address = mbi.BaseAddress.ToInt64() + regionSize;
                 }
                 report.TotalBytesScanned = totalBytesScanned;
                 report.C2Indicators = results.ToArray();
@@ -1039,14 +1152,48 @@ function Expand-EncodedCommandLine {
 }
 
 # ---------------------------------------------------------------------
-# TIER 5: THREAT INTELLIGENCE (SHA-256 & VirusTotal Lookup)
+# TIER 5: THREAT INTELLIGENCE (Local Offline IOC Feed + SHA-256 + VT)
 # ---------------------------------------------------------------------
+$script:LocalIocHashes = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+function Initialize-LocalIocHashes {
+    $script:LocalIocHashes.Clear()
+    foreach ($iocDir in @($SentinelDir, $StateDir) | Select-Object -Unique) {
+        if (-not $iocDir) { continue }
+        $iocFile = Join-Path $iocDir "ioc_hashes.txt"
+        if (Test-Path $iocFile -PathType Leaf) {
+            try {
+                Get-Content -Path $iocFile -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object {
+                    $line = $_.Trim()
+                    if ($line -and (-not $line.StartsWith("#")) -and ($line -match '^[0-9a-fA-F]{64}$')) {
+                        [void]$script:LocalIocHashes.Add($line.ToLower())
+                    }
+                }
+            } catch {}
+        }
+    }
+}
+
+function Add-LocalIocHash([string]$Sha256) {
+    if ($Sha256 -and ($Sha256.Trim() -match '^[0-9a-fA-F]{64}$')) {
+        [void]$script:LocalIocHashes.Add($Sha256.Trim().ToLower())
+    }
+}
+
+function Get-LocalIocMatch([string]$Sha256) {
+    if ([string]::IsNullOrWhiteSpace($Sha256)) { return $false }
+    return $script:LocalIocHashes.Contains($Sha256.Trim().ToLower())
+}
+
+Initialize-LocalIocHashes
+
 function Get-FileThreatIntel {
     param([string]$FilePath)
     $result = @{
-        SHA256 = "N/A"
-        VTUrl  = ""
-        VTInfo = "Local Static & Signature Analysis"
+        SHA256          = "N/A"
+        IsLocalIocMatch = $false
+        VTUrl           = ""
+        VTInfo          = "Local Static & Signature Analysis"
     }
     if (-not (Test-Path $FilePath -PathType Leaf)) { return $result }
     try {
@@ -1055,6 +1202,11 @@ function Get-FileThreatIntel {
             $sha = $hashObj.Hash.ToLower()
             $result.SHA256 = $sha
             $result.VTUrl  = "https://www.virustotal.com/gui/file/$sha"
+            if (Get-LocalIocMatch -Sha256 $sha) {
+                $result.IsLocalIocMatch = $true
+                $result.VTInfo = "MATCHED Local Threat-Intel IOC Blocklist!"
+                return $result
+            }
 
             $vtKey = Get-ActiveVtApiKey
             if (-not [string]::IsNullOrWhiteSpace($vtKey)) {
@@ -1081,7 +1233,11 @@ function Get-FileThreatIntel {
 # Note: Removed '-w hidden / -windowstyle hidden' from $script:ObfuscatedCmdRegex
 # so normal scripts and SentinelDashboard.ps1 never trigger false positives!
 # ---------------------------------------------------------------------
-$script:ObfuscatedCmdRegex = "(?i)(-enc|-encodedcommand|\s-e\s+[A-Za-z0-9+/=]{16,}|frombase64string|downloadstring|downloadfile|invoke-expression|\biex\b|invoke-webrequest\s+[^\s]+\s+-usebasicparsing\s*\|\s*iex|start-bitstransfer\s+http|amsiutils|amsiinitfailed|regsvr32\s+/s\s+/n\s+/u\s+/i:|certutil\s+-urlcache\s+-split\s+-f\s+http|mshta\s+(?:http|javascript|vbscript))"
+$script:ObfuscatedCmdRegex = "(?i)(-enc|-encodedcommand|\s-e\s+[A-Za-z0-9+/=]{16,}|frombase64string|downloadstring|downloadfile|invoke-expression|\biex\b|invoke-webrequest\s+[^\s]+\s+-usebasicparsing\s*\|\s*iex|start-bitstransfer\s+http|amsiutils|amsiinitfailed|regsvr32\s+/s\s+/n\s+/u\s+/i:|certutil\s+-urlcache\s+-split\s+-f\s+http|mshta\s+(?:http|javascript|vbscript)|comsvcs\.dll.*minidump)"
+
+$script:AntiRecoveryRansomwareRegex = "(?i)(vssadmin(\.exe)?\s+delete\s+shadows|wmic(\.exe)?\s+shadowcopy\s+delete|wbadmin(\.exe)?\s+delete\s+(catalog|systemstatebackup)|bcdedit(\.exe)?\s+/set\s+.*recoveryenabled\s+no|win32_shadowcopy.*delete\(\)|cipher\s+/w:)"
+
+$script:HighRiskExecPathRegex = "\\AppData\\Local\\Temp\\|\\Users\\Public\\|\\Downloads\\|\\AppData\\Roaming\\|\\ProgramData\\|\\Google\\Chrome\\User Data\\|\\Microsoft\\Edge\\User Data\\"
 
 # Developer & Gaming Parent Process Safe-List (Protected in %TEMP% unless hard C2/Obfuscation/Injection is proven)
 $script:WorkAndGamingParentsRegex = "(?i)^(code|devenv|rider64|idea64|studio64|node|npm|git|python|pythonw|pip|cargo|rustc|dotnet|msbuild|gcc|g\+\+|clang|cmake|ninja|go|java|javaw|gradle|docker|wsl|windowsterminal|steam|steamservice|epicgameslauncher|riotclientservices|valorant|robloxplayerbeta|robloxplayerinstaller|tslgame|overwolf)\.exe$"
@@ -1093,24 +1249,27 @@ function Get-ForensicTriage {
         [string]$CommandLine = "",
         [bool]$IsUnsigned = $true,
         [bool]$IsParentChildAnomaly = $false,
-        [bool]$IsPhishingParent = $false
+        [bool]$IsPhishingParent = $false,
+        [bool]$IsLocalIocMatch = $false,
+        [bool]$IsAntiRecoveryRansomware = $false
     )
     $expandedCmd = Expand-EncodedCommandLine -RawCommandLine $CommandLine
 
     $triage = @{
-        Entropy           = 0.0
-        RiskScore         = 0
-        RiskLevel         = "LOW"
-        C2Indicators      = @()
-        MemoryC2Count     = 0
-        RwxPrivateRegions = 0
-        UnbackedPeHeaders = 0
-        ActiveSockets     = @()
-        MitreTechniques   = @()
-        Reasons           = @()
-        DecodedCommand    = $expandedCmd
-        Summary           = ""
-        ReportFile        = ""
+        Entropy             = 0.0
+        RiskScore           = 0
+        RiskLevel           = "LOW"
+        C2Indicators        = @()
+        MemoryC2Count       = 0
+        RwxPrivateRegions   = 0
+        UnbackedPeHeaders   = 0
+        UnbackedExecThreads = 0
+        ActiveSockets       = @()
+        MitreTechniques     = @()
+        Reasons             = @()
+        DecodedCommand      = $expandedCmd
+        Summary             = ""
+        ReportFile          = ""
     }
 
     if ($FilePath -and (Test-Path $FilePath -PathType Leaf) -and ("SentinelNative.KernelControl" -as [type])) {
@@ -1126,6 +1285,7 @@ function Get-ForensicTriage {
         if ($memReport) {
             $triage.RwxPrivateRegions = $memReport.RwxPrivateRegions
             $triage.UnbackedPeHeaders = $memReport.UnbackedPeHeaders
+            $triage.UnbackedExecThreads = $memReport.UnbackedExecThreads
             if ($memReport.C2Indicators -and $memReport.C2Indicators.Count -gt 0) {
                 foreach ($rc2 in $memReport.C2Indicators) {
                     $triage.MemoryC2Count++
@@ -1200,9 +1360,19 @@ function Get-ForensicTriage {
         [void]$mitre.Add("T1027 Obfuscated/Encoded Command")
         [void]$mitre.Add("T1059.001 PowerShell")
     }
-    if ($FilePath -match "\\AppData\\Local\\Temp\\|\\Users\\Public\\|\\Google\\Chrome\\User Data\\|\\Microsoft\\Edge\\User Data\\") {
+    if ($FilePath -match $script:HighRiskExecPathRegex) {
         $score += 20
         $reasons += "HighRiskPath(+20)"
+    }
+    if ($IsLocalIocMatch) {
+        $score += 55
+        $reasons += "LocalThreatIntelIocMatch(+55)"
+        [void]$mitre.Add("T1204.002 Known Malicious IOC")
+    }
+    if ($IsAntiRecoveryRansomware -or ($expandedCmd -match $script:AntiRecoveryRansomwareRegex)) {
+        $score += 70
+        $reasons += "AntiRecoveryRansomware(+70)"
+        [void]$mitre.Add("T1490 Inhibit System Recovery")
     }
     if ($triage.C2Indicators.Count -gt 0) {
         $score += 35
@@ -1212,6 +1382,11 @@ function Get-ForensicTriage {
     if ($triage.ActiveSockets.Count -gt 0) {
         $score += 20
         $reasons += "ActiveExternalSocket(+20)"
+    }
+    if ($triage.UnbackedExecThreads -gt 0) {
+        $score += 35
+        $reasons += "UnbackedExecThread:$($triage.UnbackedExecThreads)(+35)"
+        [void]$mitre.Add("T1055.002 Unbacked Thread Injection")
     }
     if ($triage.UnbackedPeHeaders -gt 0) {
         $score += 35
@@ -1271,8 +1446,29 @@ function Get-ForensicTriage {
 }
 
 # ---------------------------------------------------------------------
-# TIER 3: EMERGENCY NETWORK KILLSWITCH
+# TIER 3: EMERGENCY NETWORK KILLSWITCH & PER-PROCESS CONTAINMENT
 # ---------------------------------------------------------------------
+function Invoke-ProcessNetworkBlock {
+    param(
+        [string]$FilePath,
+        [string]$Reason = "Containment"
+    )
+    if ([string]::IsNullOrWhiteSpace($FilePath) -or (-not (Test-Path $FilePath -PathType Leaf))) { return $false }
+    if ($LibraryOnly) { return $false }
+    try {
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if (-not $isAdmin) { return $false }
+        $hashStr = (Get-FileHash -Path $FilePath -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+        $ruleSuffix = if ($hashStr) { $hashStr.Substring(0, 12) } else { [Math]::Abs($FilePath.GetHashCode()) }
+        $ruleName = "SecuritySentinel_Block_$ruleSuffix"
+        if (-not (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue)) {
+            New-NetFirewallRule -DisplayName $ruleName -Direction Outbound -Program $FilePath -Action Block -Profile Any -Description "Security Sentinel containment: $Reason" -ErrorAction Stop | Out-Null
+            Write-Log "Per-Process Outbound Firewall Block applied for '$FilePath' ($Reason)." "TIER3"
+        }
+        return $true
+    } catch { return $false }
+}
+
 function Invoke-NetworkKillswitch {
     param([string]$Reason = "Critical Threat Containment")
     Write-Log "EMERGENCY NETWORK KILLSWITCH ACTIVATED ($Reason)" "TIER3"
@@ -1568,10 +1764,31 @@ function Restore-QuarantinedFile {
 
         $item = $mItems[$targetIdx]
         if (-not (Test-Path $item.QuarantinedPath)) { return $false }
+        if ($item.OriginalPath -match '^\\\\') { return $false }
+
+        $qItemInfo = Get-Item -LiteralPath $item.QuarantinedPath -Force -ErrorAction Stop
+        if ($qItemInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            Write-Log "Blocked Quarantine Rollback: Quarantined item is a ReparsePoint!" "CRITICAL"
+            return $false
+        }
+        if ($item.SHA256 -and ($item.SHA256 -ne "N/A")) {
+            $actualQHash = (Get-FileHash -Path $item.QuarantinedPath -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+            if (-not $actualQHash -or ($actualQHash.ToLower() -ne $item.SHA256.ToLower())) {
+                Write-Log "Blocked Quarantine Rollback: SHA-256 mismatch on '$($item.FileName)'!" "CRITICAL"
+                return $false
+            }
+        }
 
         $parentDir = Split-Path $item.OriginalPath -Parent
         if ($parentDir -and (-not (Test-Path $parentDir))) {
             New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+        }
+        if ($parentDir -and (Test-Path $parentDir)) {
+            $pInfo = Get-Item -LiteralPath $parentDir -Force -ErrorAction SilentlyContinue
+            if ($pInfo -and ($pInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                Write-Log "Blocked Quarantine Rollback: Target parent directory '$parentDir' is a ReparsePoint/Junction!" "CRITICAL"
+                return $false
+            }
         }
         Move-Item -Path $item.QuarantinedPath -Destination $item.OriginalPath -Force -ErrorAction Stop
         if (Test-Path "$($item.QuarantinedPath).meta.txt") {
@@ -1827,9 +2044,42 @@ function Parse-ProcessCreationEventXml {
     return $info
 }
 
-# ---------------------------------------------------------------------
-# 5. TIER 2, 3, 4: COMPOSITE PID|CREATIONDATE TRACKING & UNIFIED RULES
-# ---------------------------------------------------------------------
+# Parse Sysmon Event ID 10 (ProcessAccess) to detect LSASS credential dumping (MITRE T1003.001)
+function Parse-Event10LsassXml {
+    param([string]$EventXmlString)
+    $info = @{
+        SourceProcessId = 0
+        SourceImage     = ""
+        TargetImage     = ""
+        GrantedAccess   = ""
+        CallTrace       = ""
+        IsSuspicious    = $false
+    }
+    try {
+        [xml]$xml = $EventXmlString
+        foreach ($d in $xml.Event.EventData.Data) {
+            $val = "$($d.'#text')".Trim()
+            switch ($d.Name) {
+                "SourceProcessId" {
+                    if ($val -match "^0x[0-9a-fA-F]+$") { $info.SourceProcessId = [Convert]::ToInt32($val, 16) }
+                    elseif ($val -match "^\d+$")        { $info.SourceProcessId = [int]$val }
+                }
+                "SourceImage"   { $info.SourceImage   = $val }
+                "TargetImage"   { $info.TargetImage   = $val }
+                "GrantedAccess" { $info.GrantedAccess = $val }
+                "CallTrace"     { $info.CallTrace     = $val }
+            }
+        }
+        $trustedLsassCallers = "(?i)\\(csrss|wininit|services|svchost|lsass|MsMpEng|NisSrv|Taskmgr|procexp64|procexp|svchost|wbengine)\.exe$"
+        $riskyAccessMask = "(?i)^0x(1010|1410|1438|143a|1fffff|1f3fff|1f0fff|1400|0410)$"
+        if (($info.TargetImage -match "(?i)\\lsass\.exe$") -and
+            ($info.SourceImage -notmatch $trustedLsassCallers) -and
+            ($info.GrantedAccess -match $riskyAccessMask)) {
+            $info.IsSuspicious = $true
+        }
+    } catch {}
+    return $info
+}
 $knownProcs = @{}
 function Get-ProcCompositeKey($p) {
     return "$($p.ProcessId)|$($p.CreationDate)"
@@ -1899,7 +2149,31 @@ function Inspect-SingleProcess {
             }
         }
     }
-    $isShellOrLolbin  = ($cName -match "^(powershell|pwsh|cmd|mshta|wscript|cscript|regsvr32|certutil|bitsadmin)\.exe$")
+    $isShellOrLolbin  = ($cName -match "^(powershell|pwsh|cmd|mshta|wscript|cscript|regsvr32|certutil|bitsadmin|rundll32|msiexec|msbuild|installutil|forfiles|pcalua|wmic|schtasks|curl|tar)\.exe$")
+    $isAntiRecovery   = ($expandedCmd -match $script:AntiRecoveryRansomwareRegex)
+
+    # =================================================================
+    # RULE 0 (Ransomware T1490): Shadow Copy / Backup / Recovery Deletion Guard
+    # =================================================================
+    if ($isAntiRecovery) {
+        $sigTrust  = Get-BinarySignatureTrust -FilePath $exe
+        $intel     = Get-FileThreatIntel -FilePath $exe
+        Add-BehavioralSignal -ProcessId $cPid -SignalType "AntiRecoveryRansomware" -MitreTechnique "T1490 Inhibit System Recovery" -Weight 0 -Detail $cmd
+        $forensics = Get-ForensicTriage -ProcessId $cPid -FilePath $exe -CommandLine $cmd -IsUnsigned (-not $sigTrust.IsValidSigned) -IsLocalIocMatch ([bool]$intel.IsLocalIocMatch) -IsAntiRecoveryRansomware $true
+        $wasFrozen = $false
+        $actionMsg = "Ransomware Recovery-Tampering Alerted (Score: $($forensics.RiskScore)/100)"
+        if ($script:Config.AutoFreezeSuspiciousProc -and ("SentinelNative.KernelControl" -as [type])) {
+            $wasFrozen = [SentinelNative.KernelControl]::FreezeProcess($cPid)
+            if ($wasFrozen) {
+                $actionMsg = "Ransomware Recovery-Tampering Frozen via NtSuspendProcess (PID: $cPid | Score: $($forensics.RiskScore)/100)"
+                $cPid | Out-File -FilePath "$StateDir\last_frozen.pid" -Encoding UTF8 -Force
+            }
+        }
+        Show-Alert -Title "CRITICAL: Ransomware Recovery / Shadow-Copy Destruction Blocked!" `
+                   -Message "Process '$cName' (PID: $cPid, Parent: $parentName) attempted backup/recovery inhibition: $cmd" `
+                   -Level "CRITICAL" -FilePath $exe -SHA256 $intel.SHA256 -ActionTaken $actionMsg -Forensics $forensics
+        return @{ Action = "RansomwareRecoveryBlocked"; Frozen = $wasFrozen; RiskScore = $forensics.RiskScore; Level = "CRITICAL"; Forensics = $forensics }
+    }
 
     # =================================================================
     # RULE 1 & RULE 2 UNIFIED (Tier 2):
@@ -1920,7 +2194,7 @@ function Inspect-SingleProcess {
         }
 
         $isPhishingExploit = ($isOfficeParent -or $isPdfParent -or $isArchiveParent)
-        $forensics = Get-ForensicTriage -ProcessId $cPid -FilePath $exe -CommandLine $cmd -IsUnsigned $isUnsigned -IsParentChildAnomaly ($isHighRiskParent -and $isShellOrLolbin) -IsPhishingParent $isPhishingExploit
+        $forensics = Get-ForensicTriage -ProcessId $cPid -FilePath $exe -CommandLine $cmd -IsUnsigned $isUnsigned -IsParentChildAnomaly ($isHighRiskParent -and $isShellOrLolbin) -IsPhishingParent $isPhishingExploit -IsLocalIocMatch ([bool]$intel.IsLocalIocMatch)
 
         if ($hasObfuscation -or ($forensics.RiskScore -ge $minScoreToFreeze)) {
             $alertLevel = if ($hasObfuscation -or $forensics.RiskScore -ge 85) { "CRITICAL" } else { "TIER2" }
@@ -1962,7 +2236,7 @@ function Inspect-SingleProcess {
     # - Unsigned Binaries in Temp -> Only auto-frozen if RiskScore >= AutoFreezeMinRiskScore (85),
     #   meaning unsigned dev compilers/game helpers in %TEMP% (Score 60) are NEVER frozen!
     # =================================================================
-    if ($exe -and ($exe -match "\\AppData\\Local\\Temp\\|\\Google\\Chrome\\User Data\\|\\Microsoft\\Edge\\User Data\\")) {
+    if ($exe -and ($exe -match $script:HighRiskExecPathRegex)) {
         $sigTrust = Get-BinarySignatureTrust -FilePath $exe
         if ($sigTrust.IsTier1Vendor) {
             return @{ Action = "TrustedTier1Vendor"; Frozen = $false; RiskScore = 0 }
@@ -1970,8 +2244,8 @@ function Inspect-SingleProcess {
 
         $intel = Get-FileThreatIntel -FilePath $exe
         $isUnsigned = (-not $sigTrust.IsValidSigned)
-        $forensics = Get-ForensicTriage -ProcessId $cPid -FilePath $exe -CommandLine $cmd -IsUnsigned $isUnsigned -IsParentChildAnomaly $false
-        $hasHardMaliciousProof = (($forensics.C2Indicators.Count -gt 0) -or ($forensics.UnbackedPeHeaders -gt 0) -or $hasObfuscation)
+        $forensics = Get-ForensicTriage -ProcessId $cPid -FilePath $exe -CommandLine $cmd -IsUnsigned $isUnsigned -IsParentChildAnomaly $false -IsLocalIocMatch ([bool]$intel.IsLocalIocMatch)
+        $hasHardMaliciousProof = (($forensics.C2Indicators.Count -gt 0) -or ($forensics.UnbackedPeHeaders -gt 0) -or ($forensics.UnbackedExecThreads -gt 0) -or ([bool]$intel.IsLocalIocMatch) -or $hasObfuscation)
 
         if ($sigTrust.IsValidSigned) {
             # Catch Signed Threats if proven C2 / Reflective PE / Obfuscation OR spawned by Phishing Parent!
@@ -2013,6 +2287,9 @@ function Inspect-SingleProcess {
                 if ($wasFrozen) {
                     $actionMsg = "Unsigned Process Frozen via NtSuspendProcess (PID: $cPid | Score: $($forensics.RiskScore)/100)"
                     $cPid | Out-File -FilePath "$StateDir\last_frozen.pid" -Encoding UTF8 -Force
+                    if ($forensics.C2Indicators.Count -gt 0 -or $forensics.ActiveSockets.Count -gt 0) {
+                        [void](Invoke-ProcessNetworkBlock -FilePath $exe -Reason "Score $($forensics.RiskScore) C2/Network Containment")
+                    }
                 }
             }
         }
@@ -2278,7 +2555,7 @@ function Inspect-DeepTelemetryEvents {
                 $evPid = [int]$pev.ProcessId
                 if ($evPid -eq $PID -or $evPid -eq $script:VerifiedGuardianPid) { continue }
                 $msg = "$($pev.Message)"
-                if ($msg -match "(?i)([A]msiUtils|[a]msiInitFailed|[I]nvoke-Mimikatz|[M]iniDumpWriteDump|\.ROBLOSECURITY|discord(app)?\.com/api/webhooks/)") {
+                if ($msg -match "(?i)([A]msiUtils|[a]msiInitFailed|[I]nvoke-Mimikatz|[M]iniDumpWriteDump|\.ROBLOSECURITY|discord(app)?\.com/api/webhooks/|CryptUnprotectData|comsvcs\.dll.*MiniDump|Login Data)") {
                     if ($msg -match "Security Sentinel Ultra|SentinelNative|RED-TEAM & MITRE") { continue }
                     Add-BehavioralSignal -ProcessId $evPid -SignalType "ScriptBlock4104" -MitreTechnique "T1059.001 PowerShell ScriptBlock" -Weight 45 -Detail "Malicious ScriptBlock Primitive"
                     $snippet = if ($msg.Length -gt 240) { $msg.Substring(0, 240) + "..." } else { $msg }
@@ -2330,6 +2607,34 @@ function Inspect-DeepTelemetryEvents {
             }
         } catch {}
     }
+
+    # 4. Sysmon Event ID 10: LSASS Memory Access / Credential Dumping Guard (MITRE T1003.001)
+    try {
+        $lsassEvents = Get-WinEvent -FilterHashtable @{
+            LogName   = 'Microsoft-Windows-Sysmon/Operational'
+            Id        = 10
+            StartTime = $since
+        } -MaxEvents 20 -ErrorAction SilentlyContinue
+        if ($lsassEvents) {
+            foreach ($lev in $lsassEvents) {
+                $p10 = Parse-Event10LsassXml -EventXmlString $lev.ToXml()
+                if ($p10.IsSuspicious -and $p10.SourceProcessId -gt 4 -and $p10.SourceProcessId -ne $PID -and $p10.SourceProcessId -ne $script:VerifiedGuardianPid) {
+                    Add-BehavioralSignal -ProcessId $p10.SourceProcessId -SignalType "LSASSMemoryAccess" -MitreTechnique "T1003.001 LSASS Memory" -Weight 60 -Detail "$($p10.SourceImage) [$($p10.GrantedAccess)]"
+                    $action = "LSASS Access Flagged (Access: $($p10.GrantedAccess))"
+                    if ($script:Config.AutoFreezeSuspiciousProc -and ("SentinelNative.KernelControl" -as [type])) {
+                        if ([SentinelNative.KernelControl]::FreezeProcess($p10.SourceProcessId)) {
+                            $action = "LSASS Dumper Frozen via NtSuspendProcess (PID: $($p10.SourceProcessId))"
+                            $p10.SourceProcessId | Out-File -FilePath "$StateDir\last_frozen.pid" -Encoding UTF8 -Force
+                        }
+                    }
+                    $forensics = Get-ForensicTriage -ProcessId $p10.SourceProcessId -FilePath $p10.SourceImage -CommandLine "Sysmon10 Target=lsass.exe GrantedAccess=$($p10.GrantedAccess)" -IsUnsigned $true
+                    Show-Alert -Title "Tier 4: Credential Dumping Attempt on LSASS (Sysmon Event 10)!" `
+                               -Message "Process '$($p10.SourceImage)' (PID: $($p10.SourceProcessId)) opened lsass.exe with GrantedAccess '$($p10.GrantedAccess)'!" `
+                               -Level "CRITICAL" -FilePath $p10.SourceImage -ActionTaken $action -Forensics $forensics
+                }
+            }
+        }
+    } catch {}
 }
 
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
@@ -2424,7 +2729,7 @@ function Inspect-ProcessModules {
                         $forensics = Get-ForensicTriage -ProcessId $proc.Id -FilePath $modPath -CommandLine "Module in $($proc.ProcessName) (PID: $($proc.Id))" -IsUnsigned $true
 
                         # Distinguish between Confirmed Injection/C2 vs Unsigned Temp DLL
-                        if ($forensics.UnbackedPeHeaders -gt 0 -or $forensics.C2Indicators.Count -gt 0 -or $forensics.Entropy -ge 7.2) {
+                        if ($forensics.UnbackedPeHeaders -gt 0 -or $forensics.UnbackedExecThreads -gt 0 -or $forensics.C2Indicators.Count -gt 0 -or $forensics.Entropy -ge 7.2) {
                             Add-BehavioralSignal -ProcessId $proc.Id -SignalType "ConfirmedDllInjection" -MitreTechnique "T1055.001 DLL Injection" -Weight 35 -Detail $modPath
                             Show-Alert -Title "Tier 4: Confirmed Malicious DLL Injection / C2 Module!" `
                                        -Message "Unsigned high-risk module '$(Split-Path $modPath -Leaf)' in '$($proc.ProcessName).exe' (PID: $($proc.Id)) matched memory injection/C2 indicators!" `
@@ -2512,7 +2817,8 @@ while ($true) {
     }
 
     if ($loopCount % 900 -eq 0) {
-        Write-Log "Heartbeat: v8.0 Work & Gaming Safe-Mode Engines healthy ($($watchers.Count) watchers, $($knownProcs.Count) active PID|Time keys, $($baseline.Count) persistence/service vectors, $($script:VerifiedModules.Count) DLLs cached)." "INFO"
+        Write-Log "Heartbeat: v8.0 Work & Gaming Safe-Mode Engines healthy ($($watchers.Count) watchers, $($knownProcs.Count) active PID|Time keys, $($baseline.Count) persistence/service vectors, $($script:VerifiedModules.Count) DLLs cached, $($script:LocalIocHashes.Count) IOC hashes)." "INFO"
         $script:Config = Load-SentinelConfig
+        Initialize-LocalIocHashes
     }
 }
