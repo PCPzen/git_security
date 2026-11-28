@@ -225,5 +225,21 @@ Describe "Security Sentinel Ultra v8.0 Enterprise Security Controls" {
             $tr = Get-ForensicTriage -ProcessId 0 -FilePath "C:\Users\Public\bad.exe" -CommandLine "bad.exe" -IsUnsigned $true -IsLocalIocMatch $true
             $tr.RiskScore | Should -BeGreaterOrEqual 85
         }
+
+        It "Should verify single-use authenticated admin THAW token and reject replay/forged tokens" {
+            New-AuthenticatedAdminActionToken -Action "THAW" -Target "7777" | Should -Be $true
+            $act = Test-AuthenticatedAdminActionToken
+            $act | Should -Not -BeNullOrEmpty
+            $act.Action | Should -Be "THAW"
+            $act.Target | Should -Be "7777"
+            Test-AuthenticatedAdminActionToken | Should -Be $null
+        }
+
+        It "Should seal and verify whitelisted SHA-256 hashes via DPAPI" {
+            $wh = "d" * 64
+            Add-AllowedHash -Sha256 $wh | Should -Be $true
+            Initialize-AllowedHashes
+            Test-IsAllowedHash -Sha256 $wh | Should -Be $true
+        }
     }
 }

@@ -20,6 +20,7 @@ $ConfigFile    = Join-Path $SentinelDir "config.json"
 $PortableCfg   = Join-Path $PSScriptRoot "config.json"
 $LogFile       = Join-Path $SentinelDir "logs\sentinel.log"
 $LogTipFile    = Join-Path $SentinelDir "logs\sentinel.tip"
+$DashUiLogFile = Join-Path $SentinelDir "logs\dashboard_ui.log"
 $QuarDir       = Join-Path $SentinelDir "quarantine"
 $PidFile       = Join-Path $SentinelDir "sentinel.pid"
 $DashPidFile   = Join-Path $SentinelDir "dashboard.pid"
@@ -40,16 +41,67 @@ if ((-not (Test-Path $ConfigFile)) -and (Test-Path $PortableCfg)) {
     Copy-Item -Path $PortableCfg -Destination $ConfigFile -Force
 }
 
-function Thaw-FrozenProcess([int]$TargetPid) {
-    if ($TargetPid -le 0) { return $false }
-    if ("SentinelNative.KernelControl" -as [type]) {
-        try { return [SentinelNative.KernelControl]::ThawProcess($TargetPid) } catch {}
+if (-not ("SentinelDashScanner.FileInspector" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Collections.Generic;
+namespace SentinelDashScanner {
+    public static class FileInspector {
+        public static double GetEntropy(string path) {
+            try {
+                byte[] buf;
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
+                    int n = (int)Math.Min(fs.Length, 2 * 1024 * 1024);
+                    if (n <= 0) return 0.0;
+                    buf = new byte[n];
+                    n = fs.Read(buf, 0, n);
+                    if (n <= 0) return 0.0;
+                }
+                long[] c = new long[256];
+                for (int i = 0; i < buf.Length; i++) c[buf[i]]++;
+                double e = 0.0, len = buf.Length;
+                for (int i = 0; i < 256; i++) {
+                    if (c[i] > 0) { double p = c[i] / len; e -= p * (Math.Log(p) / Math.Log(2.0)); }
+                }
+                return Math.Round(e, 2);
+            } catch { return 0.0; }
+        }
+        public static string[] ExtractSuspiciousIndicators(string path) {
+            List<string> hits = new List<string>();
+            HashSet<string> uniq = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try {
+                byte[] buf;
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
+                    int n = (int)Math.Min(fs.Length, 4 * 1024 * 1024);
+                    if (n <= 0) return hits.ToArray();
+                    buf = new byte[n];
+                    fs.Read(buf, 0, n);
+                }
+                string txt = Encoding.ASCII.GetString(buf) + "\n" + Encoding.Unicode.GetString(buf);
+                string[] pats = new string[] {
+                    @"https?://(ptb\.|canary\.)?discord(app)?\.com/api/webhooks/[0-9]{15,22}/[A-Za-z0-9_-]{30,80}",
+                    @"https?://api\.telegram\.org/bot[0-9]{8,12}:[A-Za-z0-9_-]{30,50}",
+                    @"https?://[a-zA-Z0-9-]+\.(ngrok-free\.app|ngrok\.io|trycloudflare\.com|loca\.lt|workers\.dev|pastebin\.com/raw)/[^\s""'<>\\x00]{1,80}",
+                    @"https?://hooks\.slack\.com/services/[A-Za-z0-9/_-]{20,80}",
+                    @"vssadmin(\.exe)?\s+delete\s+shadows",
+                    @"wbadmin(\.exe)?\s+delete\s+(catalog|systemstatebackup)",
+                    @"amsiInitFailed"
+                };
+                foreach (string pat in pats) {
+                    foreach (Match m in Regex.Matches(txt, pat, RegexOptions.IgnoreCase)) {
+                        string v = m.Value.Trim();
+                        if (uniq.Add(v)) { hits.Add(v); if (hits.Count >= 6) return hits.ToArray(); }
+                    }
+                }
+            } catch {}
+            return hits.ToArray();
+        }
     }
-    try {
-        $thawReq = Join-Path $SentinelDir "thaw_request.pid"
-        [System.IO.File]::WriteAllText($thawReq, "$TargetPid", [System.Text.Encoding]::UTF8)
-        return $true
-    } catch { return $false }
+}
+"@ -ErrorAction SilentlyContinue
 }
 
 function Get-DashboardInstallSecretBytes {
@@ -459,6 +511,7 @@ $script:compInfo = New-Object Microsoft.VisualBasic.Devices.ComputerInfo
 
             <!-- Right Standard Controls -->
             <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button x:Name="BtnCustomScan" Content="[TARGET] Scan File / Folder" Background="#0F766E" BorderBrush="#14B8A6" Margin="0,0,7,0"/>
                 <Button x:Name="BtnScan" Content="[SCAN] Deep Threat Scan (Tier 1-5)" Background="#0284C7" BorderBrush="#38BDF8" Margin="0,0,7,0"/>
                 <Button x:Name="BtnQuarantine" Content="[FOLDER] Quarantine" Margin="0,0,7,0"/>
                 <Button x:Name="BtnSettings" Content="[JSON] Raw Config" Margin="0,0,7,0"/>
@@ -502,6 +555,7 @@ $txtClock          = $window.FindName("TxtClock")
 $txtLogs           = $window.FindName("TxtLogs")
 $btnKillswitch     = $window.FindName("BtnKillswitch")
 $btnThaw           = $window.FindName("BtnThaw")
+$btnCustomScan     = $window.FindName("BtnCustomScan")
 $btnScan           = $window.FindName("BtnScan")
 $btnQuarantine     = $window.FindName("BtnQuarantine")
 $btnSettings       = $window.FindName("BtnSettings")
@@ -525,7 +579,8 @@ function Append-DashboardLog([string]$Msg) {
     $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
     $coreLine = "[$ts] [INFO] $Msg"
     if (-not ($script:SentinelEntropyBytes -and $script:SentinelEntropyBytes.Length -ge 16)) {
-        Add-Content -Path $LogFile -Value "$coreLine [HMAC:UNAVAILABLE]" -Encoding UTF8 -ErrorAction SilentlyContinue
+        # Write un-elevated Dashboard UI notices to separate log so Watchdog's cryptographic sentinel.log HMAC chain stays pure!
+        Add-Content -Path $DashUiLogFile -Value "$coreLine [UI]" -Encoding UTF8 -ErrorAction SilentlyContinue
         return
     }
     $prevHmac = "0000000000000000"
@@ -685,10 +740,17 @@ function Update-DashboardStatus {
         $txtWebhookSub.Text = "Paste Webhook URL below"
     }
 
-    # 5. Live Log Stream
+    # 5. Live Log Stream (Watchdog HMAC-Chained Telemetry + Dashboard UI Stream)
+    $combinedLines = @()
     if (Test-Path $LogFile) {
-        $lines = Get-Content $LogFile -Tail 160 -Encoding UTF8 -ErrorAction SilentlyContinue
-        $newText = $lines -join "`r`n"
+        $combinedLines += @(Get-Content $LogFile -Tail 140 -Encoding UTF8 -ErrorAction SilentlyContinue)
+    }
+    if (Test-Path $DashUiLogFile) {
+        $combinedLines += @(Get-Content $DashUiLogFile -Tail 40 -Encoding UTF8 -ErrorAction SilentlyContinue)
+    }
+    if ($combinedLines.Count -gt 0) {
+        $sortedLines = $combinedLines | Sort-Object
+        $newText = ($sortedLines | Select-Object -Last 160) -join "`r`n"
         if ($txtLogs.Text -ne $newText) {
             $txtLogs.Text = $newText
             $txtLogs.ScrollToEnd()
@@ -762,6 +824,158 @@ $btnTestAlert.Add_Click({
 
     Append-DashboardLog "[TEST] Alert verification complete -> $webhookStatus"
     Update-DashboardStatus
+})
+
+# Helper: Load Local IOC Hashes & Sealed Whitelist for On-Demand Custom Target Scan
+function Get-DashIocAndWhitelist {
+    $iocs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($d in @($CodeDir, $SentinelDir) | Select-Object -Unique) {
+        $f = Join-Path $d "ioc_hashes.txt"
+        if (Test-Path $f -PathType Leaf) {
+            Get-Content $f -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object {
+                $t = $_.Trim()
+                if ($t -and (-not $t.StartsWith("#")) -and ($t -match '^[0-9a-fA-F]{64}$')) { [void]$iocs.Add($t.ToLower()) }
+            }
+        }
+    }
+    $allowed = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($rp in @("HKLM:\SOFTWARE\SecuritySentinel\PublicHashes", "HKLM:\SOFTWARE\SecuritySentinel\IntegrityAnchor")) {
+        if (Test-Path $rp) {
+            $rl = (Get-ItemProperty -Path $rp -Name "AllowedHashes" -ErrorAction SilentlyContinue).AllowedHashes
+            if ($rl) { ($rl -split '[,;\r\n\s]+') | Where-Object { $_ -match '^[0-9a-fA-F]{64}$' } | ForEach-Object { [void]$allowed.Add($_.ToLower()) } }
+        }
+    }
+    $secAllowedFile = Join-Path $SentinelDir "allowed_hashes.sec"
+    if (Test-Path $secAllowedFile -PathType Leaf) {
+        $dec = Unprotect-DpapiString ((Get-Content $secAllowedFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue))
+        if ($dec) { ($dec -split '[,;\r\n\s]+') | Where-Object { $_ -match '^[0-9a-fA-F]{64}$' } | ForEach-Object { [void]$allowed.Add($_.ToLower()) } }
+    }
+    return @{ IOC = $iocs; Allowed = $allowed }
+}
+
+function Invoke-CustomTargetScan([string[]]$TargetFiles, [string]$Label) {
+    Append-DashboardLog "[TARGET SCAN] ========================================================="
+    Append-DashboardLog "[TARGET SCAN] Scanning $Label ($($TargetFiles.Count) executable/script file(s))..."
+    $lists = Get-DashIocAndWhitelist
+    $cfg   = Get-SentinelConfig
+    $threatCount = 0
+    $suspCount   = 0
+    $cleanCount  = 0
+
+    foreach ($fp in $TargetFiles) {
+        if (-not (Test-Path -LiteralPath $fp -PathType Leaf)) { continue }
+        $shaObj = Get-FileHash -LiteralPath $fp -Algorithm SHA256 -ErrorAction SilentlyContinue
+        $sha    = if ($shaObj) { $shaObj.Hash.ToLower() } else { "" }
+        $leaf   = Split-Path $fp -Leaf
+
+        if ($sha -and $lists.Allowed.Contains($sha)) {
+            $cleanCount++
+            Append-DashboardLog "[WHITELISTED] $leaf (SHA256: $($sha.Substring(0,16))...)"
+            continue
+        }
+
+        $sig      = Get-AuthenticodeSignature -LiteralPath $fp -ErrorAction SilentlyContinue
+        $isSigned = ($sig -and $sig.Status -eq 'Valid')
+        $entropy  = [SentinelDashScanner.FileInspector]::GetEntropy($fp)
+        $c2Hits   = @([SentinelDashScanner.FileInspector]::ExtractSuspiciousIndicators($fp))
+        $isIoc    = ($sha -and $lists.IOC.Contains($sha))
+
+        $vtMal = 0
+        if ($sha -and $cfg.VirusTotalApiKey -and ($TargetFiles.Count -le 5 -or $c2Hits.Count -gt 0 -or $entropy -ge 7.2)) {
+            try {
+                $vtResp = Invoke-RestMethod -Uri "https://www.virustotal.com/api/v3/files/$sha" -Headers @{ "x-apikey" = $cfg.VirusTotalApiKey.Trim() } -TimeoutSec 4 -ErrorAction Stop
+                $vtMal  = [int]$vtResp.data.attributes.last_analysis_stats.malicious
+            } catch {}
+        }
+
+        $score = 0
+        $reasons = @()
+        if ($isIoc)              { $score += 70; $reasons += "MatchedLocalIOC" }
+        if ($vtMal -gt 0)        { $score += 65; $reasons += "VirusTotal:$vtMal" }
+        if (-not $isSigned)      { $score += 25; $reasons += "Unsigned" }
+        if ($entropy -ge 7.2)    { $score += 30; $reasons += "Packed(Entropy:$entropy)" }
+        if ($c2Hits.Count -gt 0) { $score += 45; $reasons += "Indicators($($c2Hits -join '; '))" }
+
+        if ($score -ge 70) {
+            $threatCount++
+            Append-DashboardLog "[CRITICAL THREAT] $leaf | Score: $score | $($reasons -join ', ') | SHA256: $sha"
+        } elseif ($score -ge 50) {
+            $suspCount++
+            Append-DashboardLog "[SUSPICIOUS] $leaf | Score: $score | $($reasons -join ', ') | SHA256: $sha"
+        } else {
+            $cleanCount++
+            if ($TargetFiles.Count -le 15) {
+                $sigTxt = if ($isSigned) { "Signed ($($sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)))" } else { "Unsigned" }
+                Append-DashboardLog "[CLEAN] $leaf | $sigTxt | Entropy: $entropy | SHA256: $($sha.Substring(0,16))..."
+            }
+        }
+    }
+    Append-DashboardLog "[TARGET SCAN] Finished: $cleanCount Clean | $suspCount Suspicious | $threatCount Critical Threat(s)."
+    Append-DashboardLog "[TARGET SCAN] ========================================================="
+    Update-DashboardStatus
+}
+
+# Button: Scan Custom File / Folder / Whitelist SHA-256
+$btnCustomScan.Add_Click({
+    $dlgXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        Title="Target Scanner &amp; SHA-256 Whitelist" Width="430" Height="250"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize" Background="#0B1120" Foreground="#F8FAFC">
+    <StackPanel Margin="20">
+        <TextBlock Text="Select On-Demand Security Action" FontSize="15" FontWeight="Bold" Foreground="#38BDF8" Margin="0,0,0,6"/>
+        <TextBlock Text="Inspect any file/folder (Entropy, Authenticode, C2, IOC, VT) or whitelist a trusted tool's SHA-256." FontSize="11" Foreground="#94A3B8" TextWrapping="Wrap" Margin="0,0,0,14"/>
+        <Button Name="BtnPickFile" Content="1. Scan Single File (.exe, .dll, .ps1, ...)" Height="34" Margin="0,0,0,8" Background="#0284C7" Foreground="White" BorderBrush="#38BDF8"/>
+        <Button Name="BtnPickFolder" Content="2. Scan Entire Folder (Up to 400 binaries/scripts)" Height="34" Margin="0,0,0,8" Background="#0F766E" Foreground="White" BorderBrush="#14B8A6"/>
+        <Button Name="BtnAllowHash" Content="3. Whitelist Trusted File by SHA-256 (Requires Admin UAC)" Height="34" Background="#1E293B" Foreground="#E2E8F0" BorderBrush="#475569"/>
+    </StackPanel>
+</Window>
+"@
+    $dlg = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml]$dlgXaml)))
+    $dlg.Owner = $window
+    $choice = @{ Mode = "" }
+    $dlg.FindName("BtnPickFile").Add_Click({ $choice.Mode = "File"; $dlg.Close() })
+    $dlg.FindName("BtnPickFolder").Add_Click({ $choice.Mode = "Folder"; $dlg.Close() })
+    $dlg.FindName("BtnAllowHash").Add_Click({ $choice.Mode = "Allow"; $dlg.Close() })
+    [void]$dlg.ShowDialog()
+
+    if ($choice.Mode -eq "File") {
+        $ofd = New-Object Microsoft.Win32.OpenFileDialog
+        $ofd.Title = "Select File to Inspect"
+        if ($ofd.ShowDialog() -eq $true) {
+            Invoke-CustomTargetScan -TargetFiles @($ofd.FileName) -Label $ofd.FileName
+        }
+    } elseif ($choice.Mode -eq "Folder") {
+        $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
+        $fbd.Description = "Select Folder to Scan for Threats (Executables, DLLs, Scripts)"
+        if ($fbd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $scanExts = @(".exe", ".dll", ".scr", ".sys", ".msi", ".ps1", ".bat", ".cmd", ".vbs", ".js", ".hta", ".wsf", ".jar", ".com", ".pif")
+            $files = @(Get-ChildItem -LiteralPath $fbd.SelectedPath -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $scanExts -contains $_.Extension.ToLower() } | Select-Object -First 400 -ExpandProperty FullName)
+            Invoke-CustomTargetScan -TargetFiles $files -Label $fbd.SelectedPath
+        }
+    } elseif ($choice.Mode -eq "Allow") {
+        $ofd = New-Object Microsoft.Win32.OpenFileDialog
+        $ofd.Title = "Select Trusted File to Whitelist by SHA-256 (Admin UAC)"
+        if ($ofd.ShowDialog() -eq $true) {
+            $hObj = Get-FileHash -LiteralPath $ofd.FileName -Algorithm SHA256 -ErrorAction SilentlyContinue
+            if ($hObj -and $hObj.Hash) {
+                $confirmAllow = [System.Windows.MessageBox]::Show(
+                    "Whitelist this file by cryptographic SHA-256?`n`nFile: $($ofd.FileName)`nSHA-256: $($hObj.Hash)`n`nAdministrator privileges (UAC) are required.",
+                    "Confirm SHA-256 Exclusion",
+                    [System.Windows.MessageBoxButton]::YesNo,
+                    [System.Windows.MessageBoxImage]::Question
+                )
+                if ($confirmAllow -eq [System.Windows.MessageBoxResult]::Yes) {
+                    try {
+                        $pAllow = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -File `"$StopScript`" -Action AllowHash -TargetSha256 `"$($hObj.Hash)`" -Confirmed" -Verb RunAs -PassThru -WindowStyle Hidden -ErrorAction Stop
+                        Watch-DaemonActionAsync -Process $pAllow -SuccessLog "[WHITELIST] Trusted SHA-256 added via Admin UAC: $($hObj.Hash)" -FailLogPrefix "[WHITELIST] Failed to add SHA-256 exclusion"
+                    } catch {
+                        Append-DashboardLog "[WHITELIST] Cancelled (Administrator elevation declined)."
+                        Update-DashboardStatus
+                    }
+                }
+            }
+        }
+    }
 })
 
 # Button: Deep Threat Scan (Tier 1 - Tier 5)
@@ -863,34 +1077,54 @@ $btnKillswitch.Add_Click({
     Update-DashboardStatus
 })
 
-# Button: Pillar 5 Safe Response - Thaw/Resume Frozen Process (NtResumeProcess) & Quarantine Rollback
+# Button: Pillar 5 Safe Response - UAC-Authenticated Thaw (NtResumeProcess) & Verified Quarantine Rollback
 $btnThaw.Add_Click({
     if (Test-Path $FrozenFile) {
         $fPid = (Get-Content $FrozenFile -ErrorAction SilentlyContinue | Select-Object -First 1).Trim()
-        $resumed = $false
         if ($fPid -match '^\d+$') {
-            $resumed = Thaw-FrozenProcess -TargetPid ([int]$fPid)
-        }
-        Remove-Item $FrozenFile -Force -ErrorAction SilentlyContinue
-        Append-DashboardLog "[PILLAR 5] NtResumeProcess executed on PID $fPid (Resumed=$resumed) & cleared freeze state."
-    } else {
-        $qManifest = Join-Path $QuarDir "quarantine_manifest.json"
-        if (Test-Path $qManifest) {
+            $confirmThaw = [System.Windows.MessageBox]::Show(
+                "Resume frozen process PID $fPid?`n`nAdministrator UAC confirmation is required to prevent unauthenticated malware self-thaw.",
+                "Confirm Authenticated Thaw (PID $fPid)",
+                [System.Windows.MessageBoxButton]::YesNo,
+                [System.Windows.MessageBoxImage]::Warning
+            )
+            if ($confirmThaw -ne [System.Windows.MessageBoxResult]::Yes) { return }
             try {
-                $mItems = @(Get-Content $qManifest -Raw -Encoding UTF8 | ConvertFrom-Json)
-                if ($mItems.Count -gt 0) {
-                    $lastItem = $mItems[-1]
-                    if ((Test-Path $lastItem.QuarantinedPath) -and $lastItem.OriginalPath) {
-                        Move-Item -Path $lastItem.QuarantinedPath -Destination $lastItem.OriginalPath -Force -ErrorAction Stop
-                        Append-DashboardLog "[PILLAR 5] Rolled back / restored quarantined file to: $($lastItem.OriginalPath)"
-                        Update-DashboardStatus
-                        return
-                    }
-                }
-            } catch {}
+                $pThaw = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -File `"$StopScript`" -Action Thaw -TargetPid $fPid -Confirmed" -Verb RunAs -PassThru -WindowStyle Hidden -ErrorAction Stop
+                Watch-DaemonActionAsync -Process $pThaw -SuccessLog "[PILLAR 5] Authenticated Admin THAW completed for PID $fPid." -FailLogPrefix "[PILLAR 5] Authenticated THAW failed or was rejected"
+            } catch {
+                Append-DashboardLog "[PILLAR 5] Thaw cancelled (Administrator elevation declined)."
+                Update-DashboardStatus
+            }
+            return
         }
-        Append-DashboardLog "[PILLAR 5] No frozen process or pending quarantine rollback queued."
     }
+
+    $qManifest = Join-Path $QuarDir "quarantine_manifest.json"
+    if (Test-Path $qManifest) {
+        try {
+            $mItems = @(Get-Content $qManifest -Raw -Encoding UTF8 | ConvertFrom-Json)
+            if ($mItems.Count -gt 0) {
+                $lastItem = $mItems[-1]
+                $confirmRest = [System.Windows.MessageBox]::Show(
+                    "Restore quarantined file and whitelist its SHA-256?`n`nFile: $($lastItem.FileName)`nDestination: $($lastItem.OriginalPath)`nSHA-256: $($lastItem.SHA256)`n`nAdministrator UAC confirmation is required (verifies SHA-256 & ReparsePoint safety).",
+                    "Confirm Authenticated Quarantine Restore",
+                    [System.Windows.MessageBoxButton]::YesNo,
+                    [System.Windows.MessageBoxImage]::Warning
+                )
+                if ($confirmRest -ne [System.Windows.MessageBoxResult]::Yes) { return }
+                try {
+                    $pRest = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -File `"$StopScript`" -Action RestoreQuarantine -QuarantinedPath `"$($lastItem.QuarantinedPath)`" -Confirmed" -Verb RunAs -PassThru -WindowStyle Hidden -ErrorAction Stop
+                    Watch-DaemonActionAsync -Process $pRest -SuccessLog "[PILLAR 5] Verified Restore & Firewall Unblock completed for: $($lastItem.OriginalPath)" -FailLogPrefix "[PILLAR 5] Quarantine Restore failed or was blocked"
+                } catch {
+                    Append-DashboardLog "[PILLAR 5] Quarantine Restore cancelled (Administrator elevation declined)."
+                    Update-DashboardStatus
+                }
+                return
+            }
+        } catch {}
+    }
+    Append-DashboardLog "[PILLAR 5] No frozen process or pending quarantine rollback queued."
     Update-DashboardStatus
 })
 
@@ -978,8 +1212,12 @@ $btnToggleDaemon.Add_Click({
 
 # Button: Clear Log
 $btnClearLog.Add_Click({
-    Remove-Item $LogFile -Force -ErrorAction SilentlyContinue
-    Append-DashboardLog "Telemetry log history cleared by user (New HMAC Chain Initialized)."
+    Remove-Item $DashUiLogFile -Force -ErrorAction SilentlyContinue
+    if ($script:SentinelEntropyBytes -and $script:SentinelEntropyBytes.Length -ge 16) {
+        Remove-Item $LogFile, $LogTipFile -Force -ErrorAction SilentlyContinue
+    }
+    $txtLogs.Text = ""
+    Append-DashboardLog "Telemetry console view cleared by user."
     Update-DashboardStatus
 })
 

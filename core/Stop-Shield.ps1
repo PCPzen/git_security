@@ -6,6 +6,11 @@
 param(
     [ValidateRange(1, 60)]
     [int]$PauseMinutes = 15,
+    [ValidateSet("Pause", "Thaw", "RestoreQuarantine", "AllowHash")]
+    [string]$Action = "Pause",
+    [int]$TargetPid = 0,
+    [string]$TargetSha256 = "",
+    [string]$QuarantinedPath = "",
     [switch]$NoElevate,
     [switch]$Confirmed
 )
@@ -36,6 +41,10 @@ $SentinelDir   = if ($RegInstallDir) {
 $PidFile       = Join-Path $StateDir "sentinel.pid"
 $GuardianPidF  = Join-Path $StateDir "guardian.pid"
 $StopTokenFile = Join-Path $StateDir "graceful_stop.token"
+$AdminActFile  = Join-Path $StateDir "admin_action.token"
+$AllowedSecF   = Join-Path $StateDir "allowed_hashes.sec"
+$QuarDir       = Join-Path $StateDir "quarantine"
+$QuarManifest  = Join-Path $QuarDir "quarantine_manifest.json"
 $PauseFile     = Join-Path $StateDir "paused_until.txt"
 $StartScript   = Join-Path $SentinelDir "Start-Shield.ps1"
 
@@ -46,10 +55,13 @@ if (-not $isAdmin) {
         Write-Host "[DENIED] Elevation required: Stopping Security Sentinel Shield requires Administrator privileges." -ForegroundColor Red
         exit 1
     }
-    Write-Host "[UAC] Administrator privileges are required to pause Security Sentinel Shield..." -ForegroundColor Yellow
+    Write-Host "[UAC] Administrator privileges are required for Security Sentinel action ($Action)..." -ForegroundColor Yellow
     try {
-        $argStr = "-NoProfile -File `"$PSCommandPath`" -PauseMinutes $PauseMinutes"
-        if ($Confirmed) { $argStr += " -Confirmed" }
+        $argStr = "-NoProfile -File `"$PSCommandPath`" -PauseMinutes $PauseMinutes -Action $Action"
+        if ($TargetPid -gt 0) { $argStr += " -TargetPid $TargetPid" }
+        if ($TargetSha256)    { $argStr += " -TargetSha256 `"$TargetSha256`"" }
+        if ($QuarantinedPath) { $argStr += " -QuarantinedPath `"$QuarantinedPath`"" }
+        if ($Confirmed)       { $argStr += " -Confirmed" }
         $elevProc = Start-Process -FilePath "powershell.exe" -ArgumentList $argStr -Verb RunAs -Wait -PassThru -ErrorAction Stop
         exit $elevProc.ExitCode
     } catch {
@@ -64,9 +76,10 @@ Write-Host "==========================================================" -Foregro
 
 # 2. Require Explicit Confirmation
 if (-not $Confirmed) {
-    $ans = Read-Host "Confirm pausing Security Sentinel Shield for $PauseMinutes minutes? Type 'YES' to confirm"
+    $actionDesc = if ($Action -eq "Pause") { "pausing Security Sentinel Shield for $PauseMinutes minutes" } else { "performing Security Sentinel action '$Action'" }
+    $ans = Read-Host "Confirm $actionDesc? Type 'YES' to confirm"
     if ($ans -cne "YES") {
-        Write-Host "[ABORTED] Pause operation cancelled by user." -ForegroundColor Yellow
+        Write-Host "[ABORTED] Operation cancelled by user." -ForegroundColor Yellow
         exit 1
     }
 }
@@ -101,6 +114,164 @@ $entropy = Get-SentinelSecret
 if (-not $entropy) {
     Write-Host "[FAIL] Integrity Anchor secret unavailable. Cannot issue authenticated stop token." -ForegroundColor Red
     exit 1
+}
+
+function Write-AdminAuditEvent([int]$EventId, [string]$Msg) {
+    try {
+        $evSource = if ([System.Diagnostics.EventLog]::SourceExists("SecuritySentinel")) { "SecuritySentinel" } else { "Windows PowerShell" }
+        $actualId = if ($evSource -eq "SecuritySentinel") { $EventId } else { 800 }
+        Write-EventLog -LogName Application -Source $evSource -EventId $actualId -EntryType Warning -Message $Msg -ErrorAction SilentlyContinue
+    } catch {}
+}
+
+function Remove-FirewallContainmentRule([string]$FilePath = "", [string]$Sha256 = "") {
+    try {
+        $h = if ($Sha256 -and $Sha256.Length -ge 12) {
+            $Sha256
+        } elseif ($FilePath -and (Test-Path $FilePath -PathType Leaf)) {
+            (Get-FileHash -Path $FilePath -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+        } else { "" }
+        if ($h -and $h.Length -ge 12) {
+            Remove-NetFirewallRule -DisplayName "SecuritySentinel_Block_$($h.Substring(0, 12).ToUpper())" -ErrorAction SilentlyContinue
+            Remove-NetFirewallRule -DisplayName "SecuritySentinel_Block_$($h.Substring(0, 12).ToLower())" -ErrorAction SilentlyContinue
+        }
+    } catch {}
+}
+
+function Add-SealedAllowedHash([string]$Sha256) {
+    if (-not $Sha256 -or ($Sha256.Trim() -notmatch '^[0-9a-fA-F]{64}$')) { return $false }
+    $norm = $Sha256.Trim().ToLower()
+    $all = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    if (Test-Path $AllowedSecF -PathType Leaf) {
+        try {
+            $rawEnc = [Convert]::FromBase64String((Get-Content $AllowedSecF -Raw -Encoding UTF8).Trim())
+            $decStr = [System.Text.Encoding]::UTF8.GetString([System.Security.Cryptography.ProtectedData]::Unprotect($rawEnc, $entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser))
+            ($decStr -split '[,;\r\n\s]+') | Where-Object { $_ -match '^[0-9a-fA-F]{64}$' } | ForEach-Object { [void]$all.Add($_.ToLower()) }
+        } catch {}
+    }
+    $pubReg = "HKLM:\SOFTWARE\SecuritySentinel\PublicHashes"
+    if (Test-Path $pubReg) {
+        try {
+            $curReg = (Get-ItemProperty -Path $pubReg -Name "AllowedHashes" -ErrorAction SilentlyContinue).AllowedHashes
+            if ($curReg) {
+                ($curReg -split '[,;\r\n\s]+') | Where-Object { $_ -match '^[0-9a-fA-F]{64}$' } | ForEach-Object { [void]$all.Add($_.ToLower()) }
+            }
+            [void]$all.Add($norm)
+            Set-ItemProperty -Path $pubReg -Name "AllowedHashes" -Value ($all -join ",") -Force
+        } catch {}
+    }
+    [void]$all.Add($norm)
+    $encBytes = [System.Security.Cryptography.ProtectedData]::Protect([System.Text.Encoding]::UTF8.GetBytes(($all -join "`n")), $entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    [System.IO.File]::WriteAllText($AllowedSecF, [Convert]::ToBase64String($encBytes), [System.Text.Encoding]::UTF8)
+    return $true
+}
+
+# Handle Elevated Authenticated Admin Sub-Actions (Thaw, RestoreQuarantine, AllowHash)
+if ($Action -eq "Thaw") {
+    if ($TargetPid -le 0) { Write-Host "[FAIL] Valid TargetPid required for Thaw." -ForegroundColor Red; exit 1 }
+    Write-AdminAuditEvent -EventId 4007 -Msg "[SecuritySentinel][THAW][EventID:4007] Administrator ($env:USERNAME) issued authenticated THAW for PID $TargetPid."
+    $payload = "THAW|$TargetPid|$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+    $enc = [System.Security.Cryptography.ProtectedData]::Protect([System.Text.Encoding]::UTF8.GetBytes($payload), $entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    [System.IO.File]::WriteAllText($AdminActFile, [Convert]::ToBase64String($enc), [System.Text.Encoding]::UTF8)
+
+    # Also resume directly via NtResumeProcess in case Watchdog is offline, and clear firewall containment
+    try {
+        if (-not ("SentinelStopNative.ResumeHelper" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+namespace SentinelStopNative {
+    public static class ResumeHelper {
+        [DllImport("ntdll.dll")] private static extern int NtResumeProcess(IntPtr h);
+        [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint a, bool i, int pid);
+        [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr h);
+        public static bool Resume(int pid) {
+            IntPtr h = OpenProcess(0x0800, false, pid);
+            if (h == IntPtr.Zero) return false;
+            try { return NtResumeProcess(h) == 0; } finally { CloseHandle(h); }
+        }
+    }
+}
+"@ -ErrorAction SilentlyContinue
+        }
+        [void][SentinelStopNative.ResumeHelper]::Resume($TargetPid)
+    } catch {}
+    $tp = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+    if ($tp -and $tp.Path) { Remove-FirewallContainmentRule -FilePath $tp.Path }
+    Remove-Item (Join-Path $StateDir "last_frozen.pid") -Force -ErrorAction SilentlyContinue
+    if ($TargetSha256) { [void](Add-SealedAllowedHash -Sha256 $TargetSha256) }
+    Write-Host "[OK] Authenticated THAW completed for PID $TargetPid." -ForegroundColor Green
+    exit 0
+}
+
+if ($Action -eq "RestoreQuarantine") {
+    if (-not (Test-Path $QuarManifest -PathType Leaf)) {
+        Write-Host "[FAIL] Quarantine manifest not found." -ForegroundColor Red
+        exit 1
+    }
+    $mItems = @(Get-Content $QuarManifest -Raw -Encoding UTF8 | ConvertFrom-Json)
+    if ($mItems.Count -eq 0) {
+        Write-Host "[INFO] Quarantine manifest is empty." -ForegroundColor Yellow
+        exit 1
+    }
+    $targetIdx = -1
+    if ([string]::IsNullOrWhiteSpace($QuarantinedPath)) {
+        $targetIdx = $mItems.Count - 1
+    } else {
+        for ($i = $mItems.Count - 1; $i -ge 0; $i--) {
+            if ($mItems[$i].QuarantinedPath -eq $QuarantinedPath) { $targetIdx = $i; break }
+        }
+    }
+    if ($targetIdx -lt 0) { Write-Host "[FAIL] Requested quarantined file not found in manifest." -ForegroundColor Red; exit 1 }
+    $item = $mItems[$targetIdx]
+    if (-not (Test-Path $item.QuarantinedPath -PathType Leaf)) { Write-Host "[FAIL] Quarantined file missing on disk." -ForegroundColor Red; exit 1 }
+    if ($item.OriginalPath -match '^\\\\') { Write-Host "[TAMPER-BLOCKED] Refusing to restore to UNC path." -ForegroundColor Red; exit 1 }
+
+    $qInfo = Get-Item -LiteralPath $item.QuarantinedPath -Force
+    if ($qInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        Write-Host "[TAMPER-BLOCKED] Quarantined item is a ReparsePoint!" -ForegroundColor Red; exit 1
+    }
+    if ($item.SHA256 -and ($item.SHA256 -ne "N/A")) {
+        $actualSha = (Get-FileHash -Path $item.QuarantinedPath -Algorithm SHA256).Hash
+        if (-not $actualSha -or ($actualSha.ToLower() -ne $item.SHA256.ToLower())) {
+            Write-Host "[TAMPER-BLOCKED] SHA-256 mismatch on quarantined item!" -ForegroundColor Red; exit 1
+        }
+    }
+    $parentDir = Split-Path $item.OriginalPath -Parent
+    if ($parentDir -and (-not (Test-Path $parentDir))) { New-Item -ItemType Directory -Path $parentDir -Force | Out-Null }
+    if ($parentDir -and (Test-Path $parentDir)) {
+        $pInfo = Get-Item -LiteralPath $parentDir -Force
+        if ($pInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            Write-Host "[TAMPER-BLOCKED] Target parent directory is a ReparsePoint/Junction!" -ForegroundColor Red; exit 1
+        }
+    }
+
+    Write-AdminAuditEvent -EventId 4008 -Msg "[SecuritySentinel][RESTORE][EventID:4008] Administrator ($env:USERNAME) restored quarantined file '$($item.FileName)' to '$($item.OriginalPath)' (SHA256: $($item.SHA256))."
+    Move-Item -Path $item.QuarantinedPath -Destination $item.OriginalPath -Force -ErrorAction Stop
+    Remove-FirewallContainmentRule -FilePath $item.OriginalPath -Sha256 $item.SHA256
+    if ($item.SHA256 -and $item.SHA256 -match '^[0-9a-fA-F]{64}$') {
+        [void](Add-SealedAllowedHash -Sha256 $item.SHA256)
+    }
+    if (Test-Path "$($item.QuarantinedPath).meta.txt") {
+        Remove-Item "$($item.QuarantinedPath).meta.txt" -Force -ErrorAction SilentlyContinue
+    }
+    $remaining = @()
+    for ($j = 0; $j -lt $mItems.Count; $j++) {
+        if ($j -ne $targetIdx) { $remaining += $mItems[$j] }
+    }
+    [System.IO.File]::WriteAllText($QuarManifest, ($remaining | ConvertTo-Json -Depth 4), [System.Text.Encoding]::UTF8)
+    Write-Host "[OK] Restored '$($item.FileName)' to '$($item.OriginalPath)' and whitelisted SHA-256." -ForegroundColor Green
+    exit 0
+}
+
+if ($Action -eq "AllowHash") {
+    if (-not (Add-SealedAllowedHash -Sha256 $TargetSha256)) {
+        Write-Host "[FAIL] Invalid SHA-256 hash provided." -ForegroundColor Red
+        exit 1
+    }
+    Write-AdminAuditEvent -EventId 4009 -Msg "[SecuritySentinel][ALLOW-HASH][EventID:4009] Administrator ($env:USERNAME) whitelisted SHA-256: $TargetSha256."
+    Write-Host "[OK] Whitelisted SHA-256: $TargetSha256" -ForegroundColor Green
+    exit 0
 }
 
 # 4. Identify Active Watchdog PID

@@ -60,6 +60,8 @@ $GuardianPath = Join-Path $SentinelDir "SentinelGuardian.ps1"
 if (-not (Test-Path $GuardianPath)) { $GuardianPath = "$StateDir\SentinelGuardian.ps1" }
 $ManifestFile = "$StateDir\manifest.json"
 $StopFlagFile = "$StateDir\graceful_stop.token"
+$AdminActFile = "$StateDir\admin_action.token"
+$AllowedSecF  = "$StateDir\allowed_hashes.sec"
 $CanaryDir    = "$env:APPDATA\SecuritySentinel_Canary"
 $MyDocsDir    = [Environment]::GetFolderPath('MyDocuments')
 if ([string]::IsNullOrWhiteSpace($MyDocsDir)) { $MyDocsDir = "$env:USERPROFILE\Documents" }
@@ -627,6 +629,49 @@ function Test-AuthenticatedStopToken {
     }
 }
 
+function New-AuthenticatedAdminActionToken {
+    param(
+        [Parameter(Mandatory=$true)][ValidateSet("THAW", "RESTORE")][string]$Action,
+        [string]$Target = ""
+    )
+    if (-not $script:SentinelEntropyBytes) { return $false }
+    try {
+        $payload = "$Action|$Target|$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+        $bytes   = [System.Text.Encoding]::UTF8.GetBytes($payload)
+        $enc     = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $script:SentinelEntropyBytes, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        [System.IO.File]::WriteAllText($AdminActFile, [Convert]::ToBase64String($enc), [System.Text.Encoding]::UTF8)
+        return $true
+    } catch { return $false }
+}
+
+function Test-AuthenticatedAdminActionToken {
+    if (-not (Test-Path $AdminActFile)) { return $null }
+    if (-not $script:SentinelEntropyBytes) {
+        Remove-Item $AdminActFile -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+    try {
+        $raw = (Get-Content $AdminActFile -Raw -Encoding UTF8).Trim()
+        Remove-Item $AdminActFile -Force -ErrorAction SilentlyContinue
+        $enc = [Convert]::FromBase64String($raw)
+        $dec = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $script:SentinelEntropyBytes, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        $plain = [System.Text.Encoding]::UTF8.GetString($dec)
+        if (-not $plain) { return $null }
+        $parts = $plain.Split('|')
+        if ($parts.Count -lt 3) { return $null }
+        $act = $parts[0].Trim().ToUpper()
+        if ($act -notin @("THAW", "RESTORE")) { return $null }
+        $target = $parts[1].Trim()
+        $ts = [long]$parts[2]
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        if ([Math]::Abs($now - $ts) -gt 90) { return $null }
+        return @{ Action = $act; Target = $target }
+    } catch {
+        Remove-Item $AdminActFile -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+}
+
 $defaultConfig = [ordered]@{
     DiscordWebhookUrl           = ""
     DiscordWebhookEncrypted     = ""
@@ -1185,7 +1230,56 @@ function Get-LocalIocMatch([string]$Sha256) {
     return $script:LocalIocHashes.Contains($Sha256.Trim().ToLower())
 }
 
+$script:AllowedSha256Hashes = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+function Initialize-AllowedHashes {
+    $script:AllowedSha256Hashes.Clear()
+    foreach ($rp in @("HKLM:\SOFTWARE\SecuritySentinel\PublicHashes", "HKLM:\SOFTWARE\SecuritySentinel\IntegrityAnchor")) {
+        if (Test-Path $rp) {
+            try {
+                $regList = (Get-ItemProperty -Path $rp -Name "AllowedHashes" -ErrorAction SilentlyContinue).AllowedHashes
+                if ($regList) {
+                    ($regList -split '[,;\r\n\s]+') | Where-Object { $_ -match '^[0-9a-fA-F]{64}$' } | ForEach-Object {
+                        [void]$script:AllowedSha256Hashes.Add($_.ToLower())
+                    }
+                }
+            } catch {}
+        }
+    }
+    if ((Test-Path $AllowedSecF -PathType Leaf) -and $script:SentinelEntropyBytes) {
+        try {
+            $rawSec = (Get-Content $AllowedSecF -Raw -Encoding UTF8).Trim()
+            $decJson = Unprotect-DpapiString $rawSec
+            if ($decJson) {
+                ($decJson -split '[,;\r\n\s]+') | Where-Object { $_ -match '^[0-9a-fA-F]{64}$' } | ForEach-Object {
+                    [void]$script:AllowedSha256Hashes.Add($_.ToLower())
+                }
+            }
+        } catch {}
+    }
+}
+
+function Add-AllowedHash([string]$Sha256) {
+    if (-not $Sha256 -or ($Sha256.Trim() -notmatch '^[0-9a-fA-F]{64}$')) { return $false }
+    if (-not $script:SentinelEntropyBytes) { return $false }
+    $norm = $Sha256.Trim().ToLower()
+    [void]$script:AllowedSha256Hashes.Add($norm)
+    $joined = ($script:AllowedSha256Hashes -join "`n")
+    $sealed = Protect-DpapiString $joined
+    if ($sealed) {
+        [System.IO.File]::WriteAllText($AllowedSecF, $sealed, [System.Text.Encoding]::UTF8)
+        return $true
+    }
+    return $false
+}
+
+function Test-IsAllowedHash([string]$Sha256) {
+    if ([string]::IsNullOrWhiteSpace($Sha256)) { return $false }
+    return $script:AllowedSha256Hashes.Contains($Sha256.Trim().ToLower())
+}
+
 Initialize-LocalIocHashes
+Initialize-AllowedHashes
 
 function Get-FileThreatIntel {
     param([string]$FilePath)
@@ -1467,6 +1561,30 @@ function Invoke-ProcessNetworkBlock {
         }
         return $true
     } catch { return $false }
+}
+
+function Remove-ProcessNetworkBlock {
+    param(
+        [string]$FilePath = "",
+        [string]$Sha256 = ""
+    )
+    if ($LibraryOnly) { return $false }
+    try {
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if (-not $isAdmin) { return $false }
+        $hashStr = if ($Sha256 -and $Sha256.Length -ge 12) {
+            $Sha256
+        } elseif ($FilePath -and (Test-Path $FilePath -PathType Leaf)) {
+            (Get-FileHash -Path $FilePath -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+        } else { "" }
+        if ($hashStr -and $hashStr.Length -ge 12) {
+            $ruleName = "SecuritySentinel_Block_$($hashStr.Substring(0, 12).ToUpper())"
+            Remove-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+            Remove-NetFirewallRule -DisplayName "SecuritySentinel_Block_$($hashStr.Substring(0, 12).ToLower())" -ErrorAction SilentlyContinue
+            return $true
+        }
+    } catch {}
+    return $false
 }
 
 function Invoke-NetworkKillswitch {
@@ -1791,6 +1909,7 @@ function Restore-QuarantinedFile {
             }
         }
         Move-Item -Path $item.QuarantinedPath -Destination $item.OriginalPath -Force -ErrorAction Stop
+        [void](Remove-ProcessNetworkBlock -FilePath $item.OriginalPath -Sha256 $item.SHA256)
         if (Test-Path "$($item.QuarantinedPath).meta.txt") {
             Remove-Item "$($item.QuarantinedPath).meta.txt" -Force -ErrorAction SilentlyContinue
         }
@@ -2243,6 +2362,9 @@ function Inspect-SingleProcess {
         }
 
         $intel = Get-FileThreatIntel -FilePath $exe
+        if (Test-IsAllowedHash -Sha256 $intel.SHA256) {
+            return @{ Action = "AllowedWhitelistedHash"; Frozen = $false; RiskScore = 0 }
+        }
         $isUnsigned = (-not $sigTrust.IsValidSigned)
         $forensics = Get-ForensicTriage -ProcessId $cPid -FilePath $exe -CommandLine $cmd -IsUnsigned $isUnsigned -IsParentChildAnomaly $false -IsLocalIocMatch ([bool]$intel.IsLocalIocMatch)
         $hasHardMaliciousProof = (($forensics.C2Indicators.Count -gt 0) -or ($forensics.UnbackedPeHeaders -gt 0) -or ($forensics.UnbackedExecThreads -gt 0) -or ([bool]$intel.IsLocalIocMatch) -or $hasObfuscation)
@@ -2757,14 +2879,26 @@ while ($true) {
             Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
             exit 0
         }
-        $thawReq = "$StateDir\thaw_request.pid"
-        if (Test-Path $thawReq) {
-            $tPid = (Get-Content $thawReq -ErrorAction SilentlyContinue | Select-Object -First 1).Trim()
-            if ($tPid -match '^\d+$' -and ("SentinelNative.KernelControl" -as [type])) {
-                [SentinelNative.KernelControl]::ThawProcess([int]$tPid) | Out-Null
-                Write-Log "Process $tPid thawed via Dashboard request." "INFO"
+        # Reject and purge any legacy unauthenticated thaw_request.pid file!
+        if (Test-Path "$StateDir\thaw_request.pid") {
+            Remove-Item "$StateDir\thaw_request.pid" -Force -ErrorAction SilentlyContinue
+            Write-Log "Blocked unauthenticated thaw_request.pid attempt (UAC-signed admin_action.token required)." "WARN"
+        }
+        $adminAct = Test-AuthenticatedAdminActionToken
+        if ($adminAct) {
+            if ($adminAct.Action -eq "THAW" -and ($adminAct.Target -match '^\d+$')) {
+                $tPidInt = [int]$adminAct.Target
+                if ("SentinelNative.KernelControl" -as [type]) {
+                    [SentinelNative.KernelControl]::ThawProcess($tPidInt) | Out-Null
+                }
+                $tProc = Get-Process -Id $tPidInt -ErrorAction SilentlyContinue
+                if ($tProc -and $tProc.Path) { [void](Remove-ProcessNetworkBlock -FilePath $tProc.Path) }
+                Remove-Item "$StateDir\last_frozen.pid" -Force -ErrorAction SilentlyContinue
+                Write-Log "Authenticated Admin THAW executed on PID $tPidInt." "INFO"
+            } elseif ($adminAct.Action -eq "RESTORE") {
+                $rOk = Restore-QuarantinedFile -QuarantinedFilePath $adminAct.Target
+                Write-Log "Authenticated Admin RESTORE executed (Success=$rOk)." "INFO"
             }
-            Remove-Item $thawReq -Force -ErrorAction SilentlyContinue
         }
     }
     $loopCount++
@@ -2820,5 +2954,6 @@ while ($true) {
         Write-Log "Heartbeat: v8.0 Work & Gaming Safe-Mode Engines healthy ($($watchers.Count) watchers, $($knownProcs.Count) active PID|Time keys, $($baseline.Count) persistence/service vectors, $($script:VerifiedModules.Count) DLLs cached, $($script:LocalIocHashes.Count) IOC hashes)." "INFO"
         $script:Config = Load-SentinelConfig
         Initialize-LocalIocHashes
+        Initialize-AllowedHashes
     }
 }

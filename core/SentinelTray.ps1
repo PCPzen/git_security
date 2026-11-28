@@ -7,6 +7,13 @@
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, System.Security
 
+# Single-instance mutex so multiple logon/launch triggers never stack duplicate tray icons
+$script:TrayMutexCreated = $false
+$script:TrayMutex = New-Object System.Threading.Mutex($true, "Local\SecuritySentinelTraySingleton", [ref]$script:TrayMutexCreated)
+if (-not $script:TrayMutexCreated) {
+    exit 0
+}
+
 $RegInstallDir = $null
 foreach ($rp in @("HKLM:\SOFTWARE\SecuritySentinel\PublicHashes", "HKLM:\SOFTWARE\SecuritySentinel\IntegrityAnchor")) {
     if (Test-Path $rp) {

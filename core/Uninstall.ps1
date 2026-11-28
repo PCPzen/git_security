@@ -84,7 +84,9 @@ Write-Host "  -> Active Watchdog & Guardian Twin processes stopped." -Foreground
 Write-Host "`n[2/4] Removing Scheduled Tasks & Integrity Anchors..." -ForegroundColor White
 Unregister-ScheduledTask -TaskName "SecuritySentinelWatchdog" -Confirm:$false -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName "SecuritySentinelGuardian" -Confirm:$false -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName "SecuritySentinelTray" -Confirm:$false -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName "SecuritySentinelAutoResume" -Confirm:$false -ErrorAction SilentlyContinue
+Get-NetFirewallRule -DisplayName "SecuritySentinel_Block_*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
 Remove-Item "HKCU:\Software\SecuritySentinel" -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item "HKLM:\SOFTWARE\SecuritySentinel" -Recurse -Force -ErrorAction SilentlyContinue
 foreach ($targetDir in @($ProgDir, $RegInstallDir, $InstallDir) | Where-Object { $_ } | Select-Object -Unique) {

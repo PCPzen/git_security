@@ -348,7 +348,8 @@ if ($isAdmin) {
     }
     $quarFolder = Join-Path $StateDir "quarantine"
     if (Test-Path $quarFolder) {
-        icacls $quarFolder /inheritance:r /grant:r "SYSTEM:(OI)(CI)(F)" /grant:r "Administrators:(OI)(CI)(F)" /C /Q 2>&1 | Out-Null
+        # Grant Users Read-Only (R) without Execute or Write so Dashboard/Tray can view manifest while malware cannot tamper or execute from quarantine
+        icacls $quarFolder /inheritance:r /grant:r "SYSTEM:(OI)(CI)(F)" /grant:r "Administrators:(OI)(CI)(F)" /grant:r "Users:(OI)(CI)(R)" /C /Q 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to apply NTFS ACL to quarantine folder $quarFolder"
         }
@@ -447,13 +448,30 @@ try {
     Write-Host "  -> [WARN] Scheduled Task registration failed: $($_.Exception.Message)" -ForegroundColor Yellow
 }
 
-# 4. Start Daemon via Verified Start-Shield.ps1 (B2, B3)
+# Register System Tray Companion Auto-Start Task at User Logon (Standard Interactive Session)
+$TrayTaskName = "SecuritySentinelTray"
+try {
+    $TrayAction   = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$TargetDir\SentinelTray.ps1`""
+    $TrayTrigger  = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $TraySettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 365)
+    Unregister-ScheduledTask -TaskName $TrayTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    $TrayPrincipal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $TrayTaskName -Action $TrayAction -Trigger $TrayTrigger -Settings $TraySettings -Principal $TrayPrincipal -Description "Security Sentinel Ultra v8.0 System Tray Companion" | Out-Null
+    Write-Host "  -> System Tray Auto-Start Task registered ($TrayTaskName)." -ForegroundColor Green
+} catch {
+    Write-Host "  -> [WARN] System Tray Task registration note: $($_.Exception.Message)" -ForegroundColor Yellow
+}
+
+# 4. Start Daemon via Verified Start-Shield.ps1 (B2, B3) & Launch Tray Companion
 Write-Host "`n[4/4] Activating Real-Time Protection Shield (v8.0 Enterprise EDR)..." -ForegroundColor White
 & powershell.exe -NoProfile -File "$TargetDir\Start-Shield.ps1"
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[FAIL] Shield failed startup verification during installation!" -ForegroundColor Red
     exit 1
 }
+try {
+    Start-ScheduledTask -TaskName $TrayTaskName -ErrorAction SilentlyContinue
+} catch {}
 
 # 5. Desktop Shortcut
 $desktopDir = [Environment]::GetFolderPath('Desktop')

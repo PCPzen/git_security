@@ -352,6 +352,41 @@ try {
         ($stopScriptText -match "RunLevel Highest")
     )
 
+    Write-Host "`n[SUITE 13] Authenticated Thaw/Restore Token, Sealed SHA-256 Whitelist, Auto-Start Tray & Target Scanner" -ForegroundColor Yellow
+    $tokCreated = New-AuthenticatedAdminActionToken -Action "THAW" -Target "4242"
+    $tokFirst   = Test-AuthenticatedAdminActionToken
+    $tokReplay  = Test-AuthenticatedAdminActionToken
+    Assert-Test -Name "Authenticated Admin Action Token (THAW) verifies once and blocks replay" -Condition (
+        $tokCreated -and ($null -ne $tokFirst) -and ($tokFirst.Action -eq "THAW") -and ($tokFirst.Target -eq "4242") -and ($null -eq $tokReplay)
+    )
+
+    [System.IO.File]::WriteAllText($AdminActFile, [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes("THAW|4242|9999999999")), [System.Text.Encoding]::UTF8)
+    $forgedAdminAct = Test-AuthenticatedAdminActionToken
+    Assert-Test -Name "Forged unauthenticated admin_action.token is strictly rejected and purged" -Condition (
+        ($null -eq $forgedAdminAct) -and (-not (Test-Path $AdminActFile))
+    )
+
+    $allowSha = "c" * 64
+    $allowSaved = Add-AllowedHash -Sha256 $allowSha
+    Initialize-AllowedHashes
+    Assert-Test -Name "Sealed SHA-256 Whitelist (allowed_hashes.sec) persists and reloads via DPAPI" -Condition (
+        $allowSaved -and (Test-IsAllowedHash -Sha256 $allowSha)
+    )
+
+    $dashText = Get-Content (Join-Path $CoreDir "SentinelDashboard.ps1") -Raw -Encoding UTF8
+    $trayText = Get-Content (Join-Path $CoreDir "SentinelTray.ps1") -Raw -Encoding UTF8
+    Assert-Test -Name "Dashboard removes thaw_request.pid, protects sentinel.log HMAC chain, and adds Custom File/Folder Scanner" -Condition (
+        ($dashText -notmatch "thaw_request\.pid") -and
+        ($dashText -notmatch "HMAC:UNAVAILABLE") -and
+        ($dashText -match "BtnCustomScan") -and
+        ($dashText -match "-Action RestoreQuarantine")
+    )
+    Assert-Test -Name "Install.ps1 registers SecuritySentinelTray auto-start, Read-Only quarantine ACL, and Tray uses singleton mutex" -Condition (
+        ($installScriptText -match "SecuritySentinelTray") -and
+        ($installScriptText -match 'Users:\(OI\)\(CI\)\(R\)') -and
+        ($trayText -match "SecuritySentinelTraySingleton")
+    )
+
     Write-Host "`n======================================================================" -ForegroundColor Cyan
     Write-Host "   SUMMARY: $passedTests / $totalTests TESTS PASSED ($failedTests FAILED)" -ForegroundColor $(if ($failedTests -eq 0) { "Green" } else { "Red" })
     Write-Host "======================================================================" -ForegroundColor Cyan
