@@ -396,6 +396,105 @@ try {
     }
     Assert-Test -Name "Dashboard XAML parses cleanly as valid XML Document without unescaped entities" -Condition $xamlValid
 
+    Write-Host "`n[SUITE 14] Security Audit Remediation (LSASS Spoof, UAC Prompt, IOC Poisoning, Multi-Level Junction, Logs ACL, EoP & FP Tuning)" -ForegroundColor Yellow
+    # 1. LSASS Event 10 spoofed path vs canonical System32/Defender paths
+    $xml10SpoofSvchost = $xml10Mal -replace 'C:\\Users\\Public\\mimikatz\.exe', 'C:\Users\Public\svchost.exe'
+    $xml10SpoofTaskmgr = $xml10Mal -replace 'C:\\Users\\Public\\mimikatz\.exe', 'C:\Temp\Taskmgr.exe'
+    $xml10SpoofMpEng   = $xml10Mal -replace 'C:\\Users\\Public\\mimikatz\.exe', 'C:\Temp\MsMpEng.exe'
+    $xml10RealDefender = $xml10Mal -replace 'C:\\Users\\Public\\mimikatz\.exe', 'C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.24010.7-0\MsMpEng.exe'
+    $p10Spoof1 = Parse-Event10LsassXml -EventXmlString $xml10SpoofSvchost
+    $p10Spoof2 = Parse-Event10LsassXml -EventXmlString $xml10SpoofTaskmgr
+    $p10Spoof3 = Parse-Event10LsassXml -EventXmlString $xml10SpoofMpEng
+    $p10RealDef = Parse-Event10LsassXml -EventXmlString $xml10RealDefender
+    Assert-Test -Name "LSASS Event 10 flags spoofed svchost/Taskmgr/MsMpEng outside canonical paths and allows real Defender path" -Condition (
+        $p10Spoof1.IsSuspicious -and $p10Spoof2.IsSuspicious -and $p10Spoof3.IsSuspicious -and (-not $p10RealDef.IsSuspicious)
+    )
+
+    # 2. Mandatory elevated 'YES' confirmation (no -Confirmed bypass) + Whitelist removal UI & Remove-AllowedHash
+    $remOk = Remove-AllowedHash -Sha256 $allowSha
+    Assert-Test -Name "Remove-AllowedHash revokes whitelisted SHA-256 cleanly" -Condition ($remOk -and (-not (Test-IsAllowedHash -Sha256 $allowSha)))
+    Assert-Test -Name "Stop-Shield enforces interactive YES for AllowHash/Restore/Thaw/RemoveHash (ignores -Confirmed)" -Condition (
+        ($stopScriptText -match "Confirm-ElevatedSensitiveAction") -and
+        ($stopScriptText -match 'if \(\$Confirmed -and \(\$Action -eq "Pause"\)\)') -and
+        ($stopScriptText -match 'if \(\$Action -eq "RemoveHash"\)') -and
+        ($dashText -match "BtnManageWhitelist") -and
+        ($dashText -match "BtnRevokeHash") -and
+        ($dashText -notmatch '-Action AllowHash[^\r\n]*-Confirmed') -and
+        ($dashText -notmatch '-Action RestoreQuarantine[^\r\n]*-Confirmed') -and
+        ($dashText -notmatch '-Action Thaw[^\r\n]*-Confirmed')
+    )
+
+    # 3. IOC poisoning defense: unsealed $StateDir\ioc_hashes.txt MUST be ignored; sealed ioc_hashes.sec accepted
+    $poisonSha = "e" * 64
+    $sealedIocSha = "f" * 64
+    $untrustedIocFile = Join-Path $StateDir "ioc_hashes.txt"
+    [System.IO.File]::WriteAllText($untrustedIocFile, $poisonSha, [System.Text.Encoding]::UTF8)
+    Initialize-LocalIocHashes
+    $poisonLoaded = Get-LocalIocMatch -Sha256 $poisonSha
+    Remove-Item $untrustedIocFile -Force -ErrorAction SilentlyContinue
+    $sealedSaved = Add-SealedLocalIocHash -Sha256 $sealedIocSha
+    Initialize-LocalIocHashes
+    $sealedLoaded = Get-LocalIocMatch -Sha256 $sealedIocSha
+    Assert-Test -Name "IOC loader ignores user-writable StateDir ioc_hashes.txt and loads DPAPI-sealed ioc_hashes.sec" -Condition (
+        (-not $poisonLoaded) -and $sealedSaved -and $sealedLoaded
+    )
+
+    # 4. Multi-level Junction/ReparsePoint check & no-overwrite in Test-SafeRestoreDestination
+    $existingTarget = Join-Path $TestStateDir "already_exists.txt"
+    [System.IO.File]::WriteAllText($existingTarget, "keep-me", [System.Text.Encoding]::UTF8)
+    $overwriteBlocked = -not (Test-SafeRestoreDestination -TargetPath $existingTarget)
+
+    $jRealTarget = Join-Path $TestStateDir "j_real_target"
+    $jLinkBase   = Join-Path $TestStateDir "j_upper_link"
+    New-Item -ItemType Directory -Path $jRealTarget -Force | Out-Null
+    $junctionBlocked = $true
+    try {
+        cmd /c mklink /J "`"$jLinkBase`"" "`"$jRealTarget`"" 2>&1 | Out-Null
+        if (Test-Path -LiteralPath $jLinkBase) {
+            # Target is 2 levels deeper under the junction; must fail BEFORE creating nested\sub
+            $nestedUnderJunction = Join-Path $jLinkBase "nested\sub\restored.exe"
+            $junctionBlocked = (-not (Test-SafeRestoreDestination -TargetPath $nestedUnderJunction)) -and (-not (Test-Path (Join-Path $jRealTarget "nested")))
+        }
+    } finally {
+        if (Test-Path -LiteralPath $jLinkBase) { cmd /c rmdir "`"$jLinkBase`"" 2>&1 | Out-Null }
+    }
+    Assert-Test -Name "Restore destination blocks existing-file overwrite and multi-level ancestor Junctions without mkdir" -Condition (
+        $overwriteBlocked -and $junctionBlocked -and
+        ($stopScriptText -match '\[System\.IO\.File\]::Move\(') -and
+        ($stopScriptText -notmatch 'Move-Item -Path \$item\.QuarantinedPath[^\r\n]*-Force')
+    )
+
+    # 5. Logs ACL, Tray no-Bypass + self-hash check, AutoResume EoP guard
+    Assert-Test -Name "Install locks logs ACL, removes Bypass from Tray task, Tray verifies own hash & AutoResume guards Highest EoP" -Condition (
+        ($installScriptText -match '\$logsFolder\s*=\s*Join-Path \$StateDir "logs"') -and
+        ($installScriptText -notmatch 'SentinelTray\.ps1.*-ExecutionPolicy Bypass|-ExecutionPolicy Bypass.*SentinelTray\.ps1') -and
+        ($trayText -match 'Test-TrustedScriptIntegrity -FilePath \$PSCommandPath') -and
+        ($stopScriptText -match '\$isInProtectedDir -and \$hashVerified')
+    )
+
+    # 6. False-Positive calibration: cipher /w: not T1490-blocked; AppData\Roaming skipped by default
+    $cipherProc = [PSCustomObject]@{
+        ProcessId       = 91055
+        ParentProcessId = 1000
+        CreationDate    = "2026120101"
+        Name            = "cipher.exe"
+        ExecutablePath  = "$env:SystemRoot\System32\cipher.exe"
+        CommandLine     = "cipher.exe /w:C:\Temp"
+    }
+    $cipherRes = Inspect-SingleProcess -p $cipherProc -procMap @{}
+    $roamingProc = [PSCustomObject]@{
+        ProcessId       = 91056
+        ParentProcessId = 1000
+        CreationDate    = "2026120102"
+        Name            = "user_app.exe"
+        ExecutablePath  = "C:\Users\tester\AppData\Roaming\MyApp\user_app.exe"
+        CommandLine     = "`"C:\Users\tester\AppData\Roaming\MyApp\user_app.exe`""
+    }
+    $roamingRes = Inspect-SingleProcess -p $roamingProc -procMap @{}
+    Assert-Test -Name "False-positive tuning: cipher /w: not auto-frozen as T1490 and AppData\Roaming opt-in off by default" -Condition (
+        ($cipherRes.Action -ne "RansomwareRecoveryBlocked") -and ($roamingRes.Action -eq "Clean")
+    )
+
     Write-Host "`n======================================================================" -ForegroundColor Cyan
     Write-Host "   SUMMARY: $passedTests / $totalTests TESTS PASSED ($failedTests FAILED)" -ForegroundColor $(if ($failedTests -eq 0) { "Green" } else { "Red" })
     Write-Host "======================================================================" -ForegroundColor Cyan

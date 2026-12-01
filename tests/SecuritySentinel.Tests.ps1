@@ -240,6 +240,32 @@ Describe "Security Sentinel Ultra v8.0 Enterprise Security Controls" {
             Add-AllowedHash -Sha256 $wh | Should -Be $true
             Initialize-AllowedHashes
             Test-IsAllowedHash -Sha256 $wh | Should -Be $true
+            Remove-AllowedHash -Sha256 $wh | Should -Be $true
+            Test-IsAllowedHash -Sha256 $wh | Should -Be $false
+        }
+
+        It "Should reject spoofed svchost.exe path in Sysmon Event 10 LSASS detection" {
+            $xmlSpoof = @"
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System><EventID>10</EventID></System>
+  <EventData>
+    <Data Name="SourceProcessId">5151</Data>
+    <Data Name="SourceImage">C:\Users\Public\svchost.exe</Data>
+    <Data Name="TargetImage">C:\Windows\System32\lsass.exe</Data>
+    <Data Name="GrantedAccess">0x1410</Data>
+  </EventData>
+</Event>
+"@
+            (Parse-Event10LsassXml -EventXmlString $xmlSpoof).IsSuspicious | Should -Be $true
+        }
+
+        It "Should ignore untrusted plaintext ioc_hashes.txt in user-writable StateDir" {
+            $poison = "9" * 64
+            $pFile = Join-Path $StateDir "ioc_hashes.txt"
+            [System.IO.File]::WriteAllText($pFile, $poison, [System.Text.Encoding]::UTF8)
+            Initialize-LocalIocHashes
+            Remove-Item $pFile -Force -ErrorAction SilentlyContinue
+            Get-LocalIocMatch -Sha256 $poison | Should -Be $false
         }
     }
 }

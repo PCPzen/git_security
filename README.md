@@ -20,8 +20,9 @@
   - `Start-Shield.ps1` ตรวจสอบค่า SHA-256 กับ Trust Anchor ก่อนรัน และรอตรวจสอบว่าโปรเซส Watchdog/Guardian ทำงานจริงก่อนแจ้งสถานะ `ACTIVE & PROTECTING`
   - `Sign-Scripts.ps1` ใช้ใบรับรองตัวเดิมซ้ำโดยอัตโนมัติ ล้างใบรับรองเก่าที่ซ้ำซ้อน บันทึก `TrustedCertThumbprint` ลง Trust Anchor และทำลาย CNG Private Key Container จริงเมื่อระบุ `-PurgePrivateKey`
 - **C1 (Tamper-Evident Log HMAC Chain & Event Log Primary):** บันทึกเหตุการณ์หลักลง Windows Event Viewer (`Application` Log, Source `SecuritySentinel`) และต่อท้ายบรรทัดใน `sentinel.log` ด้วยลูกโซ่ `[HMAC:<16-hex>]` (HMAC-SHA256) พร้อมฟังก์ชัน `Test-SentinelLogIntegrity` เพื่อตรวจจับการแก้ไขหรือลบบรรทัดย้อนหลัง
-- **C3 (Short-Lived Process Telemetry):** รองรับการอ่าน Security Event ID `4688` (พร้อม CommandLine Auditing) และ Sysmon Event ID `1` เพื่อตรวจจับโปรเซสอายุสั้นที่ทำงานและจบลงก่อนรอบการสแกนของ WMI
-- **C4 (PID-Verified Dashboard Tracking):** ติดตามสถานะหน้าต่าง Dashboard ด้วย `dashboard.pid` และตรวจสอบ CommandLine จริงแทนการเทียบชื่อไตเติลหน้าต่าง
+- **C3 (Short-Lived Process Telemetry & Sysmon LSASS Guard):** รองรับการอ่าน Security Event ID `4688` (พร้อม CommandLine Auditing), Sysmon Event ID `1`, และ Sysmon Event ID `10` (LSASS Credential Dumping Detection โดยตรวจ path เต็มของ System32 / Windows Defender + ลายเซ็น Microsoft Authenticode — **หมายเหตุ: ตัวตรวจ LSASS Event 10 ทำงานได้เฉพาะเมื่อเครื่องติดตั้งและตั้งค่า Sysmon `Microsoft-Windows-Sysmon/Operational` แล้วเท่านั้น**)
+- **C4 (PID-Verified Dashboard Tracking & Hardened Admin Actions):** ติดตามสถานะหน้าต่าง Dashboard ด้วย `dashboard.pid`, `SentinelTray.ps1` ตรวจ SHA-256 ของตัวเองก่อนทำงานโดยไม่ใช้ `-ExecutionPolicy Bypass`, การดำเนินการสำคัญ (`AllowHash`, `RemoveHash`, `RestoreQuarantine`, `Thaw`) แสดงรายละเอียดชื่อไฟล์/พาธ/SHA-256 ในคอนโซล Administrator และบังคับพิมพ์ `YES` เสมอ (ไม่รับ `-Confirmed`), พร้อมหน้าจอดูและเพิกถอน SHA-256 Whitelist ใน Dashboard
+- **D1–D3 (Protected IOC, Safe Quarantine Restore & Log ACLs):** โหลด Local IOC เฉพาะจากโฟลเดอร์ติดตั้งที่มีสิทธิ์ Admin (`Program Files`) หรือ `ioc_hashes.sec` ที่ผนึกด้วย DPAPI เท่านั้น (ไม่เชื่อไฟล์ `ioc_hashes.txt` ใน `%LOCALAPPDATA%` และไม่สั่ง auto-freeze/บล็อกเครือข่ายกับไบนารีที่ Microsoft เซ็น), ตรวจ Junction/ReparsePoint ครบทุกชั้นพาธก่อนสร้างโฟลเดอร์และไม่ทับไฟล์เดิมตอนคืนกักกัน, และล็อก ACL โฟลเดอร์ `logs\` (Users Read-Only) ควบคู่กับ Windows Event Viewer เป็นหลักฐานหลัก
 
 ---
 
@@ -36,8 +37,12 @@
    - หากมัลแวร์หรือผู้โจมตีได้รับสิทธิ์ **Administrator (Elevated)** หรือ **SYSTEM** แล้ว ผู้โจมตีสามารถใช้สิทธิ์ `SeDebugPrivilege` / `SeTakeOwnershipPrivilege` เพื่อหยุดโปรเซสระดับ Ring 3, อ่านค่า `InstallSecret` จาก `HKLM:\SOFTWARE\SecuritySentinel\IntegrityAnchor`, หรือแก้ไข Scheduled Task ได้
 3. **ขอบเขตของ DPAPI (`CurrentUser`) ในโหมดไม่ได้ติดตั้งด้วยสิทธิ์ Admin:**
    - หากรันในโหมดผู้ใช้ทั่วไปโดยไม่ได้ติดตั้ง `HKLM` Trust Anchor กุญแจความลับใน `vault.sec` และค่าใน `config.json` จะถูกปกป้องด้วย DPAPI (`DataProtectionScope::CurrentUser`) ซึ่งป้องกันการคัดลอกไฟล์ไปถอดรหัสในเครื่องอื่นหรือบัญชีอื่น แต่ไม่สามารถป้องกันมัลแวร์ที่รันภายใต้บัญชีผู้ใช้เดียวกันได้ ดังนั้นจึงแนะนำให้ติดตั้งผ่าน `1-Click-Install.bat` ด้วยสิทธิ์ Administrator เสมอ
-4. **ความเร็วในการตรวจจับโปรเซส (Process Creation Telemetry):**
-   - เมื่อรันด้วยสิทธิ์ Administrator ระบบจะลงทะเบียน `Win32_ProcessStartTrace` (ETW) ควบคู่กับการอ่าน Security Event ID `4688` (CommandLine Auditing) เพื่อลดช่องว่างของโปรเซสที่เกิดและจบเร็ว (Sub-second processes) อย่างไรก็ตาม การระงับโปรเซส (`NtSuspendProcess`) ยังคงเป็นการตอบสนองแบบ Asynchronous ใน User-Mode ไม่ใช่การบล็อกแบบ Inline Pre-Execution ในระดับ Kernel (`PsSetCreateProcessNotifyRoutineEx`)
+4. **ความเร็วในการตรวจจับโปรเซสและเงื่อนไข Sysmon (Process & LSASS Telemetry):**
+   - เมื่อรันด้วยสิทธิ์ Administrator ระบบจะลงทะเบียน `Win32_ProcessStartTrace` (ETW) ควบคู่กับการอ่าน Security Event ID `4688` (CommandLine Auditing) เพื่อลดช่องว่างของโปรเซสที่เกิดและจบเร็ว อย่างไรก็ตาม การระงับโปรเซส (`NtSuspendProcess`) เป็นการตอบสนองแบบ Asynchronous ใน User-Mode ไม่ใช่การบล็อกแบบ Inline Pre-Execution ในระดับ Kernel
+   - การตรวจจับ LSASS Access (`Parse-Event10LsassXml`) ต้องอาศัย **Microsoft Sysmon** ที่เปิดบันทึก Event ID `10` เข้าช่อง `Microsoft-Windows-Sysmon/Operational`
+5. **การลด False Positive และคำแนะนำก่อนเปิด Auto-Freeze:**
+   - ค่าเริ่มต้นใน Safe-Mode จำกัด Rule 3 ไว้ที่ `Temp`, `Downloads`, `Users\Public`, และโฟลเดอร์ Browser User Data (`MonitorRoamingAndProgramData: false` เพื่อลดการแจ้งเตือนผิดพลาดกับแอปใน `AppData\Roaming` และ `ProgramData`), ตัด `cipher /w:` ออกจากกฎ T1490, และไม่ freeze ไบนารีที่มีลายเซ็น CA ถูกต้องจากสัญญาณ `UnbackedExecThreads` เพียงอย่างเดียว (ลดผลกระทบต่อโปรแกรมที่ใช้ JIT, Packer หรือ Anti-Cheat)
+   - แนะนำให้ทดสอบและประเมินอัตรา False Positive กับชุดโปรแกรมจริงในเครื่อง (Dev, Backup, Game) ก่อนปรับใช้โหมด Auto-Freeze เข้มงวดหรือเปิด `MonitorRoamingAndProgramData`
 
 ---
 

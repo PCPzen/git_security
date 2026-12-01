@@ -8,6 +8,7 @@
     "EnableToastAlert":  true,
     "DecoyInDocuments":  true,
     "SafeWorkGamingMode":  true,
+    "MonitorRoamingAndProgramData":  false,
     "AutoFreezeSuspiciousProc":  true,
     "AutoFreezeMinRiskScore":  85,
     "AggressiveBrowserQuarantine":  false,

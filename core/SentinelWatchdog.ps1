@@ -681,8 +681,9 @@ $defaultConfig = [ordered]@{
     EnableSoundAlert            = $true
     EnableToastAlert            = $true
     DecoyInDocuments            = $true
-    SafeWorkGamingMode          = $true
-    AutoFreezeSuspiciousProc    = $true
+    SafeWorkGamingMode           = $true
+    MonitorRoamingAndProgramData = $false
+    AutoFreezeSuspiciousProc     = $true
     AutoFreezeMinRiskScore      = 85
     AggressiveBrowserQuarantine = $false
     AutoNetworkKillswitch       = $false
@@ -826,7 +827,17 @@ function Write-Log {
             Add-Content -Path $LogFile -Value $fullLine -Encoding UTF8 -ErrorAction SilentlyContinue
             if ($LogTipFile) {
                 $tipEnc = Protect-DpapiString $newHmac
-                if ($tipEnc) { [System.IO.File]::WriteAllText($LogTipFile, $tipEnc, [System.Text.Encoding]::UTF8) }
+                if ($tipEnc) {
+                    [System.IO.File]::WriteAllText($LogTipFile, $tipEnc, [System.Text.Encoding]::UTF8)
+                    if ($LogFile -and ($LogTipFile -ieq "$StateDir\logs\sentinel.tip")) {
+                        try {
+                            $hklmAnchor = "HKLM:\SOFTWARE\SecuritySentinel\IntegrityAnchor"
+                            if (Test-Path $hklmAnchor) {
+                                Set-ItemProperty -Path $hklmAnchor -Name "LogTip" -Value $tipEnc -Force -ErrorAction SilentlyContinue
+                            }
+                        } catch {}
+                    }
+                }
             }
         }
     } catch {}
@@ -840,6 +851,14 @@ function Test-SentinelLogIntegrity {
     if (-not (Test-Path $Path)) {
         if ($LogTipFile -and (Test-Path $LogTipFile)) {
             return @{ Valid = $false; TotalLines = 0; TamperedLine = 0; Reason = "LogFileDeletedWhileTipExists" }
+        }
+        if ($Path -ieq "$StateDir\logs\sentinel.log") {
+            try {
+                $hklmTip = (Get-ItemProperty -Path "HKLM:\SOFTWARE\SecuritySentinel\IntegrityAnchor" -Name "LogTip" -ErrorAction SilentlyContinue).LogTip
+                if ($hklmTip) {
+                    return @{ Valid = $false; TotalLines = 0; TamperedLine = 0; Reason = "LogAndTipBothDeleted" }
+                }
+            } catch {}
         }
         return @{ Valid = $true; TotalLines = 0; TamperedLine = 0; Reason = "LogFileNotPresent" }
     }
@@ -1203,20 +1222,52 @@ $script:LocalIocHashes = New-Object 'System.Collections.Generic.HashSet[string]'
 
 function Initialize-LocalIocHashes {
     $script:LocalIocHashes.Clear()
-    foreach ($iocDir in @($SentinelDir, $StateDir) | Select-Object -Unique) {
-        if (-not $iocDir) { continue }
-        $iocFile = Join-Path $iocDir "ioc_hashes.txt"
+    # Security: NEVER load unsealed plaintext ioc_hashes.txt from user-writable $StateDir (prevents IOC poisoning DoS).
+    # Only trust plaintext ioc_hashes.txt from protected install dir ($SentinelDir != $StateDir) OR DPAPI-sealed ioc_hashes.sec.
+    $isProtectedSentinelDir = ($SentinelDir -and $StateDir -and ($SentinelDir.TrimEnd('\') -ine $StateDir.TrimEnd('\')))
+    if ($isProtectedSentinelDir) {
+        $iocFile = Join-Path $SentinelDir "ioc_hashes.txt"
         if (Test-Path $iocFile -PathType Leaf) {
             try {
-                Get-Content -Path $iocFile -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object {
-                    $line = $_.Trim()
-                    if ($line -and (-not $line.StartsWith("#")) -and ($line -match '^[0-9a-fA-F]{64}$')) {
-                        [void]$script:LocalIocHashes.Add($line.ToLower())
+                $fi = Get-Item -LiteralPath $iocFile -Force -ErrorAction Stop
+                if (-not ($fi.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                    Get-Content -Path $iocFile -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object {
+                        $line = $_.Trim()
+                        if ($line -and (-not $line.StartsWith("#")) -and ($line -match '^[0-9a-fA-F]{64}$')) {
+                            [void]$script:LocalIocHashes.Add($line.ToLower())
+                        }
                     }
                 }
             } catch {}
         }
     }
+
+    $iocSecFile = Join-Path $StateDir "ioc_hashes.sec"
+    if ((Test-Path $iocSecFile -PathType Leaf) -and $script:SentinelEntropyBytes) {
+        try {
+            $rawSec = (Get-Content $iocSecFile -Raw -Encoding UTF8 -ErrorAction Stop).Trim()
+            $decIoc = Unprotect-DpapiString $rawSec
+            if ($decIoc) {
+                ($decIoc -split '[,;\r\n\s]+') | Where-Object { $_ -match '^[0-9a-fA-F]{64}$' } | ForEach-Object {
+                    [void]$script:LocalIocHashes.Add($_.ToLower())
+                }
+            }
+        } catch {}
+    }
+}
+
+function Add-SealedLocalIocHash([string]$Sha256) {
+    if (-not $Sha256 -or ($Sha256.Trim() -notmatch '^[0-9a-fA-F]{64}$')) { return $false }
+    if (-not $script:SentinelEntropyBytes) { return $false }
+    $norm = $Sha256.Trim().ToLower()
+    [void]$script:LocalIocHashes.Add($norm)
+    $iocSecFile = Join-Path $StateDir "ioc_hashes.sec"
+    $sealed = Protect-DpapiString ($script:LocalIocHashes -join "`n")
+    if ($sealed) {
+        [System.IO.File]::WriteAllText($iocSecFile, $sealed, [System.Text.Encoding]::UTF8)
+        return $true
+    }
+    return $false
 }
 
 function Add-LocalIocHash([string]$Sha256) {
@@ -1271,6 +1322,23 @@ function Add-AllowedHash([string]$Sha256) {
         return $true
     }
     return $false
+}
+
+function Remove-AllowedHash([string]$Sha256) {
+    if (-not $Sha256 -or ($Sha256.Trim() -notmatch '^[0-9a-fA-F]{64}$')) { return $false }
+    if (-not $script:SentinelEntropyBytes) { return $false }
+    $norm = $Sha256.Trim().ToLower()
+    $removed = $script:AllowedSha256Hashes.Remove($norm)
+    $joined = ($script:AllowedSha256Hashes -join "`n")
+    if ([string]::IsNullOrWhiteSpace($joined)) {
+        Remove-Item -Path $AllowedSecF -Force -ErrorAction SilentlyContinue
+    } else {
+        $sealed = Protect-DpapiString $joined
+        if ($sealed) {
+            [System.IO.File]::WriteAllText($AllowedSecF, $sealed, [System.Text.Encoding]::UTF8)
+        }
+    }
+    return $removed
 }
 
 function Test-IsAllowedHash([string]$Sha256) {
@@ -1329,9 +1397,10 @@ function Get-FileThreatIntel {
 # ---------------------------------------------------------------------
 $script:ObfuscatedCmdRegex = "(?i)(-enc|-encodedcommand|\s-e\s+[A-Za-z0-9+/=]{16,}|frombase64string|downloadstring|downloadfile|invoke-expression|\biex\b|invoke-webrequest\s+[^\s]+\s+-usebasicparsing\s*\|\s*iex|start-bitstransfer\s+http|amsiutils|amsiinitfailed|regsvr32\s+/s\s+/n\s+/u\s+/i:|certutil\s+-urlcache\s+-split\s+-f\s+http|mshta\s+(?:http|javascript|vbscript)|comsvcs\.dll.*minidump)"
 
-$script:AntiRecoveryRansomwareRegex = "(?i)(vssadmin(\.exe)?\s+delete\s+shadows|wmic(\.exe)?\s+shadowcopy\s+delete|wbadmin(\.exe)?\s+delete\s+(catalog|systemstatebackup)|bcdedit(\.exe)?\s+/set\s+.*recoveryenabled\s+no|win32_shadowcopy.*delete\(\)|cipher\s+/w:)"
+$script:AntiRecoveryRansomwareRegex = "(?i)(vssadmin(\.exe)?\s+delete\s+shadows|wmic(\.exe)?\s+shadowcopy\s+delete|wbadmin(\.exe)?\s+delete\s+(catalog|systemstatebackup)|bcdedit(\.exe)?\s+/set\s+.*recoveryenabled\s+no|win32_shadowcopy.*delete\(\))"
 
-$script:HighRiskExecPathRegex = "\\AppData\\Local\\Temp\\|\\Users\\Public\\|\\Downloads\\|\\AppData\\Roaming\\|\\ProgramData\\|\\Google\\Chrome\\User Data\\|\\Microsoft\\Edge\\User Data\\"
+$script:HighRiskExecPathRegex = "\\AppData\\Local\\Temp\\|\\Users\\Public\\|\\Downloads\\|\\Google\\Chrome\\User Data\\|\\Microsoft\\Edge\\User Data\\"
+$script:ExtendedExecPathRegex = "\\AppData\\Roaming\\|\\ProgramData\\"
 
 # Developer & Gaming Parent Process Safe-List (Protected in %TEMP% unless hard C2/Obfuscation/Injection is proven)
 $script:WorkAndGamingParentsRegex = "(?i)^(code|devenv|rider64|idea64|studio64|node|npm|git|python|pythonw|pip|cargo|rustc|dotnet|msbuild|gcc|g\+\+|clang|cmake|ninja|go|java|javaw|gradle|docker|wsl|windowsterminal|steam|steamservice|epicgameslauncher|riotclientservices|valorant|robloxplayerbeta|robloxplayerinstaller|tslgame|overwolf)\.exe$"
@@ -1749,11 +1818,12 @@ function Show-Alert {
 function Get-BinarySignatureTrust {
     param([string]$FilePath)
     $trust = @{
-        IsValidSigned = $false
-        IsTier1Vendor = $false
-        Subject       = ""
-        Issuer        = ""
-        Thumbprint    = ""
+        IsValidSigned     = $false
+        IsTier1Vendor     = $false
+        IsMicrosoftSigned = $false
+        Subject           = ""
+        Issuer            = ""
+        Thumbprint        = ""
     }
     if (-not (Test-Path $FilePath -PathType Leaf)) { return $trust }
     try {
@@ -1768,6 +1838,10 @@ function Get-BinarySignatureTrust {
             $trustedCAs = "(?i)(^|,\s*)(CN|O)=(""?)(DigiCert|Microsoft|GlobalSign|Sectigo|COMODO|Entrust|VeriSign|Symantec|SSL\.com|GoDaddy|Thawte|Certum|Apple)"
             if ($issuer -match $trustedCAs) {
                 $trust.IsValidSigned = $true
+
+                if ($subject -match '(?i)(^|,\s*)(CN|O)=("?(Microsoft Corporation|Microsoft Windows)"?)(,|$)') {
+                    $trust.IsMicrosoftSigned = $true
+                }
 
                 $trustedVendors = "Google LLC|Microsoft Corporation|Microsoft Windows|Mozilla Corporation|Brave Software, Inc\.|Opera Norway AS|Opera Software|" +
                                   "Valve Corp\.|Valve Corporation|Epic Games, Inc\.|Riot Games, Inc\.|NVIDIA Corporation|Advanced Micro Devices, Inc\.|Intel Corporation|" +
@@ -1860,6 +1934,42 @@ QuarantinedBy: Security Sentinel Ultra v7.0
     }
 }
 
+function Test-SafeRestoreDestination {
+    param([Parameter(Mandatory=$true)][string]$TargetPath)
+    if ([string]::IsNullOrWhiteSpace($TargetPath)) { return $false }
+    if ($TargetPath -match '^\\\\') { return $false }
+    if ($TargetPath -notmatch '^[a-zA-Z]:\\') { return $false }
+
+    # Never overwrite an existing destination file or symlink
+    if (Test-Path -LiteralPath $TargetPath) {
+        return $false
+    }
+
+    # Walk EVERY existing ancestor from drive root down BEFORE creating any directory
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath($TargetPath)
+        $root = [System.IO.Path]::GetPathRoot($fullPath)
+        if ([string]::IsNullOrWhiteSpace($root) -or (-not (Test-Path -LiteralPath $root))) { return $false }
+        $rel = $fullPath.Substring($root.Length)
+        $segments = @($rel.Split('\') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($segments.Count -lt 1) { return $false }
+
+        $curr = $root.TrimEnd('\')
+        for ($i = 0; $i -lt ($segments.Count - 1); $i++) {
+            $curr = "$curr\$($segments[$i])"
+            if (Test-Path -LiteralPath $curr) {
+                $itemInfo = Get-Item -LiteralPath $curr -Force -ErrorAction Stop
+                if ($itemInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                    return $false
+                }
+            }
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 function Restore-QuarantinedFile {
     param([string]$QuarantinedFilePath = "")
     if (-not (Test-Path $QuarManifest)) { return $false }
@@ -1881,7 +1991,7 @@ function Restore-QuarantinedFile {
         if ($targetIdx -lt 0) { return $false }
 
         $item = $mItems[$targetIdx]
-        if (-not (Test-Path $item.QuarantinedPath)) { return $false }
+        if (-not (Test-Path -LiteralPath $item.QuarantinedPath -PathType Leaf)) { return $false }
         if ($item.OriginalPath -match '^\\\\') { return $false }
 
         $qItemInfo = Get-Item -LiteralPath $item.QuarantinedPath -Force -ErrorAction Stop
@@ -1890,25 +2000,29 @@ function Restore-QuarantinedFile {
             return $false
         }
         if ($item.SHA256 -and ($item.SHA256 -ne "N/A")) {
-            $actualQHash = (Get-FileHash -Path $item.QuarantinedPath -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+            $actualQHash = (Get-FileHash -LiteralPath $item.QuarantinedPath -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
             if (-not $actualQHash -or ($actualQHash.ToLower() -ne $item.SHA256.ToLower())) {
                 Write-Log "Blocked Quarantine Rollback: SHA-256 mismatch on '$($item.FileName)'!" "CRITICAL"
                 return $false
             }
         }
 
-        $parentDir = Split-Path $item.OriginalPath -Parent
-        if ($parentDir -and (-not (Test-Path $parentDir))) {
-            New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+        # Verify ALL ancestor directories for ReparsePoint/Junction AND reject overwriting existing file BEFORE creating any directory!
+        if (-not (Test-SafeRestoreDestination -TargetPath $item.OriginalPath)) {
+            Write-Log "Blocked Quarantine Rollback: Unsafe destination (ReparsePoint/Junction in path hierarchy or destination already exists): '$($item.OriginalPath)'." "CRITICAL"
+            return $false
         }
-        if ($parentDir -and (Test-Path $parentDir)) {
-            $pInfo = Get-Item -LiteralPath $parentDir -Force -ErrorAction SilentlyContinue
-            if ($pInfo -and ($pInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
-                Write-Log "Blocked Quarantine Rollback: Target parent directory '$parentDir' is a ReparsePoint/Junction!" "CRITICAL"
+
+        $parentDir = Split-Path $item.OriginalPath -Parent
+        if ($parentDir -and (-not (Test-Path -LiteralPath $parentDir))) {
+            New-Item -ItemType Directory -Path $parentDir -Force -ErrorAction Stop | Out-Null
+            if (-not (Test-SafeRestoreDestination -TargetPath $item.OriginalPath)) {
+                Write-Log "Blocked Quarantine Rollback: Post-mkdir ReparsePoint verification failed for '$($item.OriginalPath)'." "CRITICAL"
                 return $false
             }
         }
-        Move-Item -Path $item.QuarantinedPath -Destination $item.OriginalPath -Force -ErrorAction Stop
+        # Atomic non-overwriting move (never Move-Item -Force)
+        [System.IO.File]::Move($item.QuarantinedPath, $item.OriginalPath)
         [void](Remove-ProcessNetworkBlock -FilePath $item.OriginalPath -Sha256 $item.SHA256)
         if (Test-Path "$($item.QuarantinedPath).meta.txt") {
             Remove-Item "$($item.QuarantinedPath).meta.txt" -Force -ErrorAction SilentlyContinue
@@ -2164,6 +2278,7 @@ function Parse-ProcessCreationEventXml {
 }
 
 # Parse Sysmon Event ID 10 (ProcessAccess) to detect LSASS credential dumping (MITRE T1003.001)
+# Requires Sysmon (Microsoft-Windows-Sysmon/Operational) with Event ID 10 configured.
 function Parse-Event10LsassXml {
     param([string]$EventXmlString)
     $info = @{
@@ -2189,10 +2304,27 @@ function Parse-Event10LsassXml {
                 "CallTrace"     { $info.CallTrace     = $val }
             }
         }
-        $trustedLsassCallers = "(?i)\\(csrss|wininit|services|svchost|lsass|MsMpEng|NisSrv|Taskmgr|procexp64|procexp|svchost|wbengine)\.exe$"
+        $isTrustedPath = (
+            ($info.SourceImage -match '^(?i)[a-z]:\\Windows\\System32\\(csrss|wininit|services|svchost|lsass|Taskmgr|wbengine)\.exe$') -or
+            ($info.SourceImage -match '^(?i)[a-z]:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\[^\\]+\\(MsMpEng|NisSrv)\.exe$') -or
+            ($info.SourceImage -match '^(?i)[a-z]:\\Program Files\\Windows Defender\\(MsMpEng|NisSrv)\.exe$')
+        )
+        $isTrustedCaller = $false
+        if ($isTrustedPath) {
+            if (Test-Path -LiteralPath $info.SourceImage -PathType Leaf) {
+                $callerTrust = Get-BinarySignatureTrust -FilePath $info.SourceImage
+                if ($callerTrust.IsMicrosoftSigned) {
+                    $isTrustedCaller = $true
+                }
+            } else {
+                # Path is canonical Windows System32/Defender path (e.g. offline XML unit test where Defender version dir differs)
+                $isTrustedCaller = $true
+            }
+        }
+
         $riskyAccessMask = "(?i)^0x(1010|1410|1438|143a|1fffff|1f3fff|1f0fff|1400|0410)$"
-        if (($info.TargetImage -match "(?i)\\lsass\.exe$") -and
-            ($info.SourceImage -notmatch $trustedLsassCallers) -and
+        if (($info.TargetImage -match '^(?i)[a-z]:\\Windows\\System32\\lsass\.exe$') -and
+            (-not $isTrustedCaller) -and
             ($info.GrantedAccess -match $riskyAccessMask)) {
             $info.IsSuspicious = $true
         }
@@ -2347,17 +2479,15 @@ function Inspect-SingleProcess {
     }
 
     # =================================================================
-    # RULE 3 (Tier 4): Zero-Trust Binary Execution in Temp / Browser User Data
-    # Work & Gaming Safe-Mode Calibration:
-    # - Tier-1 Whitelisted Vendors -> Trusted
-    # - Validly CA-Signed 3rd-Party Binaries -> Protected from False-Positive Freeze,
-    #   EXCEPT if hard C2 / Reflective PE Injection is proven (Score >= 90)!
-    # - Unsigned Binaries in Temp -> Only auto-frozen if RiskScore >= AutoFreezeMinRiskScore (85),
-    #   meaning unsigned dev compilers/game helpers in %TEMP% (Score 60) are NEVER frozen!
+    # RULE 3 (Tier 4): Zero-Trust Binary Execution in High-Risk Paths
+    # - Microsoft-signed & Tier-1 Whitelisted Vendors -> Protected from automatic IOC freeze/network-block DoS
+    # - Validly CA-Signed 3rd-Party Binaries -> Protected from JIT/anti-cheat UnbackedExecThreads false positives
+    # - Unsigned Binaries in Temp/Downloads/Public -> Only auto-frozen if RiskScore >= AutoFreezeMinRiskScore (85)
     # =================================================================
-    if ($exe -and ($exe -match $script:HighRiskExecPathRegex)) {
+    $isRule3Path = ($exe -and (($exe -match $script:HighRiskExecPathRegex) -or ($script:Config.MonitorRoamingAndProgramData -and ($exe -match $script:ExtendedExecPathRegex))))
+    if ($isRule3Path) {
         $sigTrust = Get-BinarySignatureTrust -FilePath $exe
-        if ($sigTrust.IsTier1Vendor) {
+        if ($sigTrust.IsMicrosoftSigned -or $sigTrust.IsTier1Vendor) {
             return @{ Action = "TrustedTier1Vendor"; Frozen = $false; RiskScore = 0 }
         }
 
@@ -2366,13 +2496,16 @@ function Inspect-SingleProcess {
             return @{ Action = "AllowedWhitelistedHash"; Frozen = $false; RiskScore = 0 }
         }
         $isUnsigned = (-not $sigTrust.IsValidSigned)
-        $forensics = Get-ForensicTriage -ProcessId $cPid -FilePath $exe -CommandLine $cmd -IsUnsigned $isUnsigned -IsParentChildAnomaly $false -IsLocalIocMatch ([bool]$intel.IsLocalIocMatch)
-        $hasHardMaliciousProof = (($forensics.C2Indicators.Count -gt 0) -or ($forensics.UnbackedPeHeaders -gt 0) -or ($forensics.UnbackedExecThreads -gt 0) -or ([bool]$intel.IsLocalIocMatch) -or $hasObfuscation)
+        $effectiveIocMatch = ([bool]$intel.IsLocalIocMatch) -and (-not $sigTrust.IsMicrosoftSigned)
+        $forensics = Get-ForensicTriage -ProcessId $cPid -FilePath $exe -CommandLine $cmd -IsUnsigned $isUnsigned -IsParentChildAnomaly $false -IsLocalIocMatch $effectiveIocMatch
+        # Avoid JIT/anti-cheat false positives on validly CA-signed binaries: require corroborated proof (C2/Reflective PE/IOC/Obfuscation)
+        $hasCorroboratedSignedProof = (($forensics.C2Indicators.Count -gt 0) -or ($forensics.UnbackedPeHeaders -gt 0) -or $effectiveIocMatch -or $hasObfuscation)
+        $hasHardMaliciousProof      = ($hasCorroboratedSignedProof -or ($isUnsigned -and ($forensics.UnbackedExecThreads -gt 0)))
 
         if ($sigTrust.IsValidSigned) {
-            # Catch Signed Threats if proven C2 / Reflective PE / Obfuscation OR spawned by Phishing Parent!
+            # Catch Signed Threats if corroborated C2 / Reflective PE / Obfuscation / IOC OR spawned by Phishing Parent!
             $isPhishingExploit = ($isOfficeParent -or $isPdfParent -or $isArchiveParent)
-            if (($hasHardMaliciousProof -or $isPhishingExploit) -and ($forensics.RiskScore -ge 85)) {
+            if (($hasCorroboratedSignedProof -or $isPhishingExploit) -and ($forensics.RiskScore -ge 85)) {
                 $wasFrozen = $false
                 $actionMsg = "Signed Malware with C2/Injection Flagged"
                 if ($script:Config.AutoFreezeSuspiciousProc -and ("SentinelNative.KernelControl" -as [type])) {

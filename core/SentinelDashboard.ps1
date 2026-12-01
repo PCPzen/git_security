@@ -20,7 +20,7 @@ $ConfigFile    = Join-Path $SentinelDir "config.json"
 $PortableCfg   = Join-Path $PSScriptRoot "config.json"
 $LogFile       = Join-Path $SentinelDir "logs\sentinel.log"
 $LogTipFile    = Join-Path $SentinelDir "logs\sentinel.tip"
-$DashUiLogFile = Join-Path $SentinelDir "logs\dashboard_ui.log"
+$DashUiLogFile = Join-Path $SentinelDir "dashboard_ui.log"
 $QuarDir       = Join-Path $SentinelDir "quarantine"
 $PidFile       = Join-Path $SentinelDir "sentinel.pid"
 $DashPidFile   = Join-Path $SentinelDir "dashboard.pid"
@@ -829,14 +829,20 @@ $btnTestAlert.Add_Click({
 # Helper: Load Local IOC Hashes & Sealed Whitelist for On-Demand Custom Target Scan
 function Get-DashIocAndWhitelist {
     $iocs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($d in @($CodeDir, $SentinelDir) | Select-Object -Unique) {
-        $f = Join-Path $d "ioc_hashes.txt"
+    # Security: Only load plaintext ioc_hashes.txt from protected $CodeDir ($CodeDir != $SentinelDir) or sealed ioc_hashes.sec
+    if ($CodeDir -and $SentinelDir -and ($CodeDir.TrimEnd('\') -ine $SentinelDir.TrimEnd('\'))) {
+        $f = Join-Path $CodeDir "ioc_hashes.txt"
         if (Test-Path $f -PathType Leaf) {
             Get-Content $f -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object {
                 $t = $_.Trim()
                 if ($t -and (-not $t.StartsWith("#")) -and ($t -match '^[0-9a-fA-F]{64}$')) { [void]$iocs.Add($t.ToLower()) }
             }
         }
+    }
+    $secIocFile = Join-Path $SentinelDir "ioc_hashes.sec"
+    if (Test-Path $secIocFile -PathType Leaf) {
+        $decIoc = Unprotect-DpapiString ((Get-Content $secIocFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue))
+        if ($decIoc) { ($decIoc -split '[,;\r\n\s]+') | Where-Object { $_ -match '^[0-9a-fA-F]{64}$' } | ForEach-Object { [void]$iocs.Add($_.ToLower()) } }
     }
     $allowed = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($rp in @("HKLM:\SOFTWARE\SecuritySentinel\PublicHashes", "HKLM:\SOFTWARE\SecuritySentinel\IntegrityAnchor")) {
@@ -919,14 +925,15 @@ function Invoke-CustomTargetScan([string[]]$TargetFiles, [string]$Label) {
 $btnCustomScan.Add_Click({
     $dlgXaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        Title="Target Scanner &amp; SHA-256 Whitelist" Width="430" Height="250"
+        Title="Target Scanner &amp; SHA-256 Whitelist" Width="450" Height="295"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize" Background="#0B1120" Foreground="#F8FAFC">
     <StackPanel Margin="20">
         <TextBlock Text="Select On-Demand Security Action" FontSize="15" FontWeight="Bold" Foreground="#38BDF8" Margin="0,0,0,6"/>
-        <TextBlock Text="Inspect any file/folder (Entropy, Authenticode, C2, IOC, VT) or whitelist a trusted tool's SHA-256." FontSize="11" Foreground="#94A3B8" TextWrapping="Wrap" Margin="0,0,0,14"/>
+        <TextBlock Text="Inspect any file/folder (Entropy, Authenticode, C2, IOC, VT) or manage SHA-256 exclusions." FontSize="11" Foreground="#94A3B8" TextWrapping="Wrap" Margin="0,0,0,14"/>
         <Button Name="BtnPickFile" Content="1. Scan Single File (.exe, .dll, .ps1, ...)" Height="34" Margin="0,0,0,8" Background="#0284C7" Foreground="White" BorderBrush="#38BDF8"/>
         <Button Name="BtnPickFolder" Content="2. Scan Entire Folder (Up to 400 binaries/scripts)" Height="34" Margin="0,0,0,8" Background="#0F766E" Foreground="White" BorderBrush="#14B8A6"/>
-        <Button Name="BtnAllowHash" Content="3. Whitelist Trusted File by SHA-256 (Requires Admin UAC)" Height="34" Background="#1E293B" Foreground="#E2E8F0" BorderBrush="#475569"/>
+        <Button Name="BtnAllowHash" Content="3. Whitelist Trusted File by SHA-256 (Admin Console YES)" Height="34" Margin="0,0,0,8" Background="#1E293B" Foreground="#E2E8F0" BorderBrush="#475569"/>
+        <Button Name="BtnManageWhitelist" Content="4. View / Remove Whitelisted SHA-256 Hashes" Height="34" Background="#312E81" Foreground="#E0E7FF" BorderBrush="#6366F1"/>
     </StackPanel>
 </Window>
 "@
@@ -936,6 +943,7 @@ $btnCustomScan.Add_Click({
     $dlg.FindName("BtnPickFile").Add_Click({ $choice.Mode = "File"; $dlg.Close() })
     $dlg.FindName("BtnPickFolder").Add_Click({ $choice.Mode = "Folder"; $dlg.Close() })
     $dlg.FindName("BtnAllowHash").Add_Click({ $choice.Mode = "Allow"; $dlg.Close() })
+    $dlg.FindName("BtnManageWhitelist").Add_Click({ $choice.Mode = "Manage"; $dlg.Close() })
     [void]$dlg.ShowDialog()
 
     if ($choice.Mode -eq "File") {
@@ -959,15 +967,15 @@ $btnCustomScan.Add_Click({
             $hObj = Get-FileHash -LiteralPath $ofd.FileName -Algorithm SHA256 -ErrorAction SilentlyContinue
             if ($hObj -and $hObj.Hash) {
                 $confirmAllow = [System.Windows.MessageBox]::Show(
-                    "Whitelist this file by cryptographic SHA-256?`n`nFile: $($ofd.FileName)`nSHA-256: $($hObj.Hash)`n`nAdministrator privileges (UAC) are required.",
+                    "Open elevated Admin Console to whitelist this file by SHA-256?`n`nFile: $($ofd.FileName)`nSHA-256: $($hObj.Hash)`n`nYou must review the details and type 'YES' inside the elevated console.",
                     "Confirm SHA-256 Exclusion",
                     [System.Windows.MessageBoxButton]::YesNo,
                     [System.Windows.MessageBoxImage]::Question
                 )
                 if ($confirmAllow -eq [System.Windows.MessageBoxResult]::Yes) {
                     try {
-                        $pAllow = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -File `"$StopScript`" -Action AllowHash -TargetSha256 `"$($hObj.Hash)`" -Confirmed" -Verb RunAs -PassThru -WindowStyle Hidden -ErrorAction Stop
-                        Watch-DaemonActionAsync -Process $pAllow -SuccessLog "[WHITELIST] Trusted SHA-256 added via Admin UAC: $($hObj.Hash)" -FailLogPrefix "[WHITELIST] Failed to add SHA-256 exclusion"
+                        $pAllow = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -File `"$StopScript`" -Action AllowHash -TargetSha256 `"$($hObj.Hash)`" -TargetLabel `"$($ofd.FileName)`"" -Verb RunAs -PassThru -WindowStyle Normal -ErrorAction Stop
+                        Watch-DaemonActionAsync -Process $pAllow -SuccessLog "[WHITELIST] Trusted SHA-256 added via Admin Console: $($hObj.Hash)" -FailLogPrefix "[WHITELIST] SHA-256 exclusion cancelled or failed"
                     } catch {
                         Append-DashboardLog "[WHITELIST] Cancelled (Administrator elevation declined)."
                         Update-DashboardStatus
@@ -975,6 +983,62 @@ $btnCustomScan.Add_Click({
                 }
             }
         }
+    } elseif ($choice.Mode -eq "Manage") {
+        $wlXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        Title="SHA-256 Whitelist Manager" Width="620" Height="370"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize" Background="#0B1120" Foreground="#F8FAFC">
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Grid.Row="0" Margin="0,0,0,10">
+            <TextBlock Text="Active SHA-256 Whitelisted Exclusions" FontSize="15" FontWeight="Bold" Foreground="#38BDF8"/>
+            <TextBlock Text="Select any SHA-256 hash below to revoke its permanent exclusion (requires Admin Console 'YES' confirmation)." FontSize="11" Foreground="#94A3B8" Margin="0,4,0,0"/>
+        </StackPanel>
+        <ListBox Grid.Row="1" Name="LstWhitelist" Background="#060911" Foreground="#E2E8F0" BorderBrush="#1E293B" FontFamily="Consolas" FontSize="12" Margin="0,0,0,12"/>
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button Name="BtnRevokeHash" Content="Remove Selected Hash (Admin UAC)" Height="32" Padding="14,4" Margin="0,0,8,0" Background="#991B1B" Foreground="White" BorderBrush="#EF4444"/>
+            <Button Name="BtnCloseWl" Content="Close" Height="32" Padding="14,4" Background="#1E293B" Foreground="#E2E8F0" BorderBrush="#475569"/>
+        </StackPanel>
+    </Grid>
+</Window>
+"@
+        $wlDlg = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml]$wlXaml)))
+        $wlDlg.Owner = $window
+        $lstWl = $wlDlg.FindName("LstWhitelist")
+        $refreshWl = {
+            $lstWl.Items.Clear()
+            $curLists = Get-DashIocAndWhitelist
+            foreach ($hItem in ($curLists.Allowed | Sort-Object)) {
+                [void]$lstWl.Items.Add($hItem)
+            }
+            if ($lstWl.Items.Count -eq 0) {
+                [void]$lstWl.Items.Add("(No SHA-256 hashes currently whitelisted)")
+            }
+        }
+        & $refreshWl
+        $wlDlg.FindName("BtnRevokeHash").Add_Click({
+            $sel = "$($lstWl.SelectedItem)".Trim()
+            if ($sel -notmatch '^[0-9a-fA-F]{64}$') {
+                [System.Windows.MessageBox]::Show("Please select a valid SHA-256 hash entry first.", "Whitelist Manager", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
+                return
+            }
+            try {
+                $pRem = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -File `"$StopScript`" -Action RemoveHash -TargetSha256 `"$sel`"" -Verb RunAs -Wait -PassThru -WindowStyle Normal -ErrorAction Stop
+                if ($pRem.ExitCode -eq 0) {
+                    Append-DashboardLog "[WHITELIST] Revoked SHA-256 exclusion via Admin Console: $sel"
+                    & $refreshWl
+                    Update-DashboardStatus
+                }
+            } catch {
+                Append-DashboardLog "[WHITELIST] Revoke cancelled (Administrator elevation declined)."
+            }
+        })
+        $wlDlg.FindName("BtnCloseWl").Add_Click({ $wlDlg.Close() })
+        [void]$wlDlg.ShowDialog()
     }
 })
 
@@ -1090,7 +1154,7 @@ $btnThaw.Add_Click({
             )
             if ($confirmThaw -ne [System.Windows.MessageBoxResult]::Yes) { return }
             try {
-                $pThaw = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -File `"$StopScript`" -Action Thaw -TargetPid $fPid -Confirmed" -Verb RunAs -PassThru -WindowStyle Hidden -ErrorAction Stop
+                $pThaw = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -File `"$StopScript`" -Action Thaw -TargetPid $fPid" -Verb RunAs -PassThru -WindowStyle Normal -ErrorAction Stop
                 Watch-DaemonActionAsync -Process $pThaw -SuccessLog "[PILLAR 5] Authenticated Admin THAW completed for PID $fPid." -FailLogPrefix "[PILLAR 5] Authenticated THAW failed or was rejected"
             } catch {
                 Append-DashboardLog "[PILLAR 5] Thaw cancelled (Administrator elevation declined)."
@@ -1114,7 +1178,7 @@ $btnThaw.Add_Click({
                 )
                 if ($confirmRest -ne [System.Windows.MessageBoxResult]::Yes) { return }
                 try {
-                    $pRest = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -File `"$StopScript`" -Action RestoreQuarantine -QuarantinedPath `"$($lastItem.QuarantinedPath)`" -Confirmed" -Verb RunAs -PassThru -WindowStyle Hidden -ErrorAction Stop
+                    $pRest = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -File `"$StopScript`" -Action RestoreQuarantine -QuarantinedPath `"$($lastItem.QuarantinedPath)`"" -Verb RunAs -PassThru -WindowStyle Normal -ErrorAction Stop
                     Watch-DaemonActionAsync -Process $pRest -SuccessLog "[PILLAR 5] Verified Restore & Firewall Unblock completed for: $($lastItem.OriginalPath)" -FailLogPrefix "[PILLAR 5] Quarantine Restore failed or was blocked"
                 } catch {
                     Append-DashboardLog "[PILLAR 5] Quarantine Restore cancelled (Administrator elevation declined)."

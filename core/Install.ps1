@@ -337,7 +337,7 @@ if ($isAdmin) {
     if ($trustedTp) { Set-ItemProperty -Path $pubKey -Name "TrustedCertThumbprint" -Value $trustedTp -Force }
     Set-ItemProperty -Path $pubKey -Name "InstallDir" -Value $TargetDir -Force
 
-    foreach ($s in $coreScripts) {
+    foreach ($s in ($coreScripts + @("ioc_hashes.txt"))) {
         $sf = Join-Path $TargetDir $s
         if (Test-Path $sf) {
             icacls $sf /inheritance:r /grant:r "SYSTEM:(F)" /grant:r "Administrators:(F)" /grant:r "Users:(RX)" /C /Q 2>&1 | Out-Null
@@ -352,6 +352,14 @@ if ($isAdmin) {
         icacls $quarFolder /inheritance:r /grant:r "SYSTEM:(OI)(CI)(F)" /grant:r "Administrators:(OI)(CI)(F)" /grant:r "Users:(OI)(CI)(R)" /C /Q 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to apply NTFS ACL to quarantine folder $quarFolder"
+        }
+    }
+    $logsFolder = Join-Path $StateDir "logs"
+    if (Test-Path $logsFolder) {
+        # Grant Users Read-Only (R) on logs folder so unprivileged malware cannot delete sentinel.log + sentinel.tip together
+        icacls $logsFolder /inheritance:r /grant:r "SYSTEM:(OI)(CI)(F)" /grant:r "Administrators:(OI)(CI)(F)" /grant:r "Users:(OI)(CI)(R)" /C /Q 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to apply NTFS ACL to logs folder $logsFolder"
         }
     }
     Write-Host "  -> Target Isolation ($TargetDir), HKLM IntegrityAnchor + PublicHashes & NTFS ACL Hardening verified." -ForegroundColor Green
@@ -448,10 +456,10 @@ try {
     Write-Host "  -> [WARN] Scheduled Task registration failed: $($_.Exception.Message)" -ForegroundColor Yellow
 }
 
-# Register System Tray Companion Auto-Start Task at User Logon (Standard Interactive Session)
+# Register System Tray Companion Auto-Start Task at User Logon (Standard Interactive Session, No -ExecutionPolicy Bypass)
 $TrayTaskName = "SecuritySentinelTray"
 try {
-    $TrayAction   = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$TargetDir\SentinelTray.ps1`""
+    $TrayAction   = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -File `"$TargetDir\SentinelTray.ps1`""
     $TrayTrigger  = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $TraySettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 365)
     Unregister-ScheduledTask -TaskName $TrayTaskName -Confirm:$false -ErrorAction SilentlyContinue

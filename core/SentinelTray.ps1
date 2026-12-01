@@ -116,6 +116,14 @@ function Test-TrustedScriptIntegrity([string]$FilePath) {
     return $false
 }
 
+# Fail-Closed Self-Integrity Check: Verify SentinelTray.ps1 itself against Trust Anchor before starting
+if ($PSCommandPath -and (-not (Test-TrustedScriptIntegrity -FilePath $PSCommandPath))) {
+    try {
+        [System.Windows.Forms.MessageBox]::Show("SentinelTray.ps1 failed Trust Anchor SHA-256 self-integrity verification! Exiting.", "Security Sentinel Tamper Alert", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    } catch {}
+    exit 1
+}
+
 # 1. Initialize Application Context & NotifyIcon
 $appContext = New-Object System.Windows.Forms.ApplicationContext
 $notify = New-Object System.Windows.Forms.NotifyIcon
